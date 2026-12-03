@@ -132,9 +132,18 @@ jobs:
           cargo install cargo-ndk --version 4.1.2 --locked
           bash sdk/rust-core/build-android.sh
           git diff --exit-code -- sdk/android/tracelet-sdk/src/main/kotlin/uniffi
+          # Use the same Maven Central mirror as the upstream Flutter example.
+          cat > "$RUNNER_TEMP/tracelet-repositories.gradle" <<'GRADLE'
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories.maven {
+                  url = settings.uri('https://maven-central.storage-download.googleapis.com/maven2/')
+              }
+          }
+          GRADLE
           cd sdk/android
           version="$(sed -n 's/^SDK_VERSION=//p' gradle.properties)-memolanes-${GITHUB_SHA:0:8}"
-          ./gradlew :tracelet-sdk:publishReleasePublicationToMavenLocal \
+          ./gradlew --init-script "$RUNNER_TEMP/tracelet-repositories.gradle" \
+            :tracelet-sdk:publishReleasePublicationToMavenLocal \
             "-PSDK_VERSION=$version" "-Dmaven.repo.local=$RUNNER_TEMP/tracelet-maven"
           mkdir "$RUNNER_TEMP/tracelet-android"
           publication="$RUNNER_TEMP/tracelet-maven/com/ikolvi/tracelet-sdk/$version"
