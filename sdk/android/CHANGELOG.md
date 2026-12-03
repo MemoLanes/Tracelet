@@ -1,3 +1,9 @@
+## Unreleased
+
+**FIX**: Preserve measured zero speed through native and Rust processing. Motion uses validated platform speed or significant position displacement, rejects sub-500ms derivations and duplicate fixes, and treats unavailable speed through the existing slowing countdown. Diagnostic snapshots distinguish motion evidence from recorded speed.
+
+**FEAT**: Add `motion.enableGpsTremorOverride` (default `true`) to disable Smart mode's near-zero-speed override. Speed evidence now comes from the pace input, not the accepted-position cache. Smart owns the combined moving state, and native takeover no longer forces the speed input stationary when only the accelerometer settles.
+
 ## 3.8.10 - 2026-11-12
 
 **FIX**: `LocationService.start()` stops a running service whose record was created in the background (`serviceCreatedInForeground == false`) before starting it again when the app is in the foreground (`ProcessLifecycleOwner` ≥ STARTED), so Android creates a new, foreground-created record that is granted location ([#436](https://github.com/Ikolvi/Tracelet/issues/436)).

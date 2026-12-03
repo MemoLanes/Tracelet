@@ -117,7 +117,7 @@ enum TlTrackingMode { location, geofences, periodic }
 
 enum TlMotionDetectionMode { accelerometer, speed, smart }
 
-enum TlStationaryTrackingMode { periodic, geofences }
+enum TlStationaryTrackingMode { periodic, geofences, continuous }
 
 enum TlGeofenceAction { enter, exit, dwell }
 
@@ -663,6 +663,8 @@ class TlAndroidConfig {
     this.scheduleUseAlarmManager,
     this.foregroundService,
     this.releaseWakelockWhenStationary,
+    this.useLocationManager,
+    this.stationaryLocationUpdateInterval,
   });
 
   int? locationUpdateInterval;
@@ -687,6 +689,10 @@ class TlAndroidConfig {
   /// Resolves Issue #162.
   bool? releaseWakelockWhenStationary;
 
+  bool? useLocationManager;
+
+  int? stationaryLocationUpdateInterval;
+
   List<Object?> _toList() {
     return <Object?>[
       locationUpdateInterval,
@@ -699,6 +705,8 @@ class TlAndroidConfig {
       scheduleUseAlarmManager,
       foregroundService,
       releaseWakelockWhenStationary,
+      useLocationManager,
+      stationaryLocationUpdateInterval,
     ];
   }
 
@@ -719,6 +727,8 @@ class TlAndroidConfig {
       scheduleUseAlarmManager: result[7] as bool?,
       foregroundService: result[8] as TlForegroundServiceConfig?,
       releaseWakelockWhenStationary: result[9] as bool?,
+      useLocationManager: result[10] as bool?,
+      stationaryLocationUpdateInterval: result[11] as int?,
     );
   }
 
@@ -749,6 +759,11 @@ class TlAndroidConfig {
         _deepEquals(
           releaseWakelockWhenStationary,
           other.releaseWakelockWhenStationary,
+        ) &&
+        _deepEquals(useLocationManager, other.useLocationManager) &&
+        _deepEquals(
+          stationaryLocationUpdateInterval,
+          other.stationaryLocationUpdateInterval,
         );
   }
 
@@ -1297,6 +1312,8 @@ class TlMotionConfig {
     this.stationaryPeriodicInterval,
     this.stationaryPeriodicAccuracy,
     this.speedWakeConfirmCount,
+    this.enableGpsTremorOverride,
+    this.stationaryExitDistanceMeters,
   });
 
   int? stopTimeout;
@@ -1343,6 +1360,11 @@ class TlMotionConfig {
 
   int? speedWakeConfirmCount;
 
+  /// Appended to preserve wire indexes; null keeps native compatibility defaults.
+  bool? enableGpsTremorOverride;
+
+  double? stationaryExitDistanceMeters;
+
   List<Object?> _toList() {
     return <Object?>[
       stopTimeout,
@@ -1367,6 +1389,8 @@ class TlMotionConfig {
       stationaryPeriodicInterval,
       stationaryPeriodicAccuracy,
       speedWakeConfirmCount,
+      enableGpsTremorOverride,
+      stationaryExitDistanceMeters,
     ];
   }
 
@@ -1400,6 +1424,8 @@ class TlMotionConfig {
       stationaryPeriodicInterval: result[19] as int?,
       stationaryPeriodicAccuracy: result[20] as TlDesiredAccuracy?,
       speedWakeConfirmCount: result[21] as int?,
+      enableGpsTremorOverride: result[22] as bool?,
+      stationaryExitDistanceMeters: result[23] as double?,
     );
   }
 
@@ -1451,7 +1477,12 @@ class TlMotionConfig {
           stationaryPeriodicAccuracy,
           other.stationaryPeriodicAccuracy,
         ) &&
-        _deepEquals(speedWakeConfirmCount, other.speedWakeConfirmCount);
+        _deepEquals(speedWakeConfirmCount, other.speedWakeConfirmCount) &&
+        _deepEquals(enableGpsTremorOverride, other.enableGpsTremorOverride) &&
+        _deepEquals(
+          stationaryExitDistanceMeters,
+          other.stationaryExitDistanceMeters,
+        );
   }
 
   @override

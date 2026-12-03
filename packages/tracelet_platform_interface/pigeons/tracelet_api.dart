@@ -26,7 +26,7 @@ enum TlTrackingMode { location, geofences, periodic }
 
 enum TlMotionDetectionMode { accelerometer, speed, smart }
 
-enum TlStationaryTrackingMode { periodic, geofences }
+enum TlStationaryTrackingMode { periodic, geofences, continuous }
 
 enum TlGeofenceAction { enter, exit, dwell }
 
@@ -220,6 +220,8 @@ class TlAndroidConfig {
     this.scheduleUseAlarmManager,
     this.foregroundService,
     this.releaseWakelockWhenStationary,
+    this.useLocationManager,
+    this.stationaryLocationUpdateInterval,
   });
 
   final int? locationUpdateInterval;
@@ -235,6 +237,9 @@ class TlAndroidConfig {
   /// Drops the OEM Wakelock when the device enters a fully stationary state.
   /// Resolves Issue #162.
   final bool? releaseWakelockWhenStationary;
+
+  final bool? useLocationManager;
+  final int? stationaryLocationUpdateInterval;
 }
 
 class TlLiveActivityConfig {
@@ -418,6 +423,8 @@ class TlMotionConfig {
     this.shakeThreshold,
     this.stillThreshold,
     this.stillSampleCount,
+    this.enableGpsTremorOverride,
+    this.stationaryExitDistanceMeters,
   });
   final int? stopTimeout;
   final int? motionTriggerDelay;
@@ -441,6 +448,9 @@ class TlMotionConfig {
   final int? stationaryPeriodicInterval;
   final TlDesiredAccuracy? stationaryPeriodicAccuracy;
   final int? speedWakeConfirmCount;
+  /// Appended to preserve wire indexes; null keeps native compatibility defaults.
+  final bool? enableGpsTremorOverride;
+  final double? stationaryExitDistanceMeters;
 }
 
 class TlGeofenceConfig {

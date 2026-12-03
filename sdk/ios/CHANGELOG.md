@@ -1,3 +1,9 @@
+## Unreleased
+
+**FIX**: Preserve measured zero speed through native and Rust processing. Motion uses validated platform speed or significant position displacement, rejects sub-500ms derivations and duplicate fixes, and treats unavailable speed through the existing slowing countdown. Diagnostic snapshots distinguish motion evidence from recorded speed.
+
+**FEAT**: Add `motion.enableGpsTremorOverride` (default `true`) to disable Smart mode's near-zero-speed override. The override reads the current pace input with freshness and quality checks instead of the previous accepted fix; switch logs include the trigger, both motion inputs, speed source, age and accuracy.
+
 ## 3.8.10 - 2026-11-12
 
 **FIX**: `StateManager.sessionTrackingMode` records the strategy `start()`, `startPeriodic()` and `startGeofences()` started, separately from `trackingMode`, which `switchToStationaryGeofencesForce` rewrites as a pace. `ready()`, the `setConfig` restart and `autoResumeTracking` switch on it in every motion mode, replacing the SMART/SPEED special case (iOS side of [#447](https://github.com/Ikolvi/Tracelet/issues/447), [#449](https://github.com/Ikolvi/Tracelet/issues/449)).

@@ -235,6 +235,8 @@ class TraceletHostApiImpl(
             put("periodicUseExactAlarms", c.android.periodicUseExactAlarms)
             put("scheduleUseAlarmManager", c.android.scheduleUseAlarmManager)
             put("releaseWakelockWhenStationary", c.android.releaseWakelockWhenStationary)
+            put("useLocationManager", c.android.useLocationManager)
+            put("stationaryLocationUpdateInterval", c.android.stationaryLocationUpdateInterval)
             // Foreground-service fields are nullable end to end: null means the
             // caller never mentioned the field, and ConfigManager.setConfig()
             // skips nulls so the persisted notification settings survive a
@@ -320,6 +322,8 @@ class TraceletHostApiImpl(
             put("stationaryPeriodicInterval", c.motion.stationaryPeriodicInterval)
             put("stationaryPeriodicAccuracy", c.motion.stationaryPeriodicAccuracy?.raw)
             put("speedWakeConfirmCount", c.motion.speedWakeConfirmCount)
+            // Leave an omitted partial-update value unresolved at the bridge.
+            put("enableGpsTremorOverride", c.motion.enableGpsTremorOverride)
         })
         put("geofence", buildMap {
             put("geofenceInitialTriggerEntry", c.geofence.geofenceInitialTriggerEntry)
