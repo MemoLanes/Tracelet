@@ -1,0 +1,156 @@
+name: MemoLanes binary release
+
+on:
+  push:
+    branches: [rebuild/github-release]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the binaries and source tag to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: memolanes-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate Flutter bindings
+        run: |
+          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+          cargo binstall -y --force cargo-expand flutter_rust_bridge_codegen@2.13.0
+          cd packages/tracelet_platform_interface
+          flutter pub get
+          flutter_rust_bridge_codegen generate --skip-fvm-install
+      - name: Build XCFramework
+        run: |
+          bash sdk/rust-core/build-ios.sh
+          git diff --exit-code -- sdk/rust-core/core/src/frb_generated.rs sdk/ios/Sources/TraceletSDK
+          xcodebuild build -scheme TraceletSDK -destination 'generic/platform=iOS Simulator'
+          ditto -c -k --keepParent sdk/rust-core/out/TraceletCore.xcframework "$RUNNER_TEMP/TraceletCore.xcframework.zip"
+          tar -cf "$RUNNER_TEMP/bindings.tar" \
+            packages/tracelet_platform_interface/lib/src/rust \
+            packages/tracelet_ios/ios/tracelet_ios/Sources/tracelet_ios/frb_generated.h
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-binary
+          path: ${{ runner.temp }}/TraceletCore.xcframework.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bindings
+          path: ${{ runner.temp }}/bindings.tar
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    env:
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4.0.4
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build and export AAR
+        id: build
+        run: |
+          sdkmanager "ndk;$NDK_VERSION" "platforms;android-36"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          cargo install cargo-ndk --version 4.1.2 --locked
+          bash sdk/rust-core/build-android.sh
+          git diff --exit-code -- sdk/android/tracelet-sdk/src/main/kotlin/uniffi
+          cd sdk/android
+          version="$(sed -n 's/^SDK_VERSION=//p' gradle.properties)-memolanes-${GITHUB_SHA:0:8}"
+          ./gradlew :tracelet-sdk:publishReleasePublicationToMavenLocal \
+            "-PSDK_VERSION=$version" "-Dmaven.repo.local=$RUNNER_TEMP/tracelet-maven"
+          mkdir "$RUNNER_TEMP/tracelet-android"
+          publication="$RUNNER_TEMP/tracelet-maven/com/ikolvi/tracelet-sdk/$version"
+          cp "$publication/tracelet-sdk-$version.aar" "$publication/tracelet-sdk-$version.module" "$RUNNER_TEMP/tracelet-android/"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-binary
+          path: ${{ runner.temp }}/tracelet-android/
+          if-no-files-found: error
+
+  publish:
+    needs: [ios, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SDK_VERSION: ${{ needs.android.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*-binary'
+          merge-multiple: true
+          path: ${{ runner.temp }}/tracelet-assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: bindings
+          path: ${{ runner.temp }}
+      - name: Prepare source for the release tag
+        run: |
+          tag="tracelet-$GITHUB_SHA"
+          assets="$RUNNER_TEMP/tracelet-assets"
+          tar -xf "$RUNNER_TEMP/bindings.tar"
+          python3 scripts/configure_memolanes_release.py "$assets" "$GITHUB_REPOSITORY" "$tag" "$SDK_VERSION"
+          git add Package.swift packages/tracelet_android/android/build.gradle
+          git add -f packages/tracelet_platform_interface/lib/src/rust \
+            packages/tracelet_ios/ios/tracelet_ios/Sources/tracelet_ios/frb_generated.h
+          git diff --cached --stat
+
+      - name: Publish source tag and binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        run: |
+          tag="tracelet-$GITHUB_SHA"
+          assets="$RUNNER_TEMP/tracelet-assets"
+          draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .draft")
+          if [[ "$draft" == false ]]; then
+            echo "$tag is already published"
+            exit 0
+          fi
+
+          existing_tag=$(git ls-remote --refs origin "refs/tags/$tag")
+          if [[ -n "$existing_tag" ]]; then
+            git fetch --no-tags origin "refs/tags/$tag"
+            test "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git write-tree)"
+            test "$(git rev-parse FETCH_HEAD^)" = "$GITHUB_SHA"
+          else
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Pin binaries for $tag"
+            git push origin "HEAD:refs/tags/$tag"
+          fi
+
+          if [[ -z "$draft" ]]; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
+              --title "$tag" --notes "Built from source commit $GITHUB_SHA."
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "$assets"/*
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
