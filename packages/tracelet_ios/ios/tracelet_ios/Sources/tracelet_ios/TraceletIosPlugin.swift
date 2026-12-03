@@ -265,8 +265,16 @@ public class TraceletIosPlugin: NSObject, FlutterPlugin, DartSyncInterceptor {
         let launchedForLocation = (launchOptions?[UIApplication.LaunchOptionsKey.location] as? Bool) == true
         TraceletSdk.shared.logger.debug("didFinishLaunchingWithOptions: launchedForLocation=\(launchedForLocation)")
         let backgroundWithoutOptions = launchOptions == nil && application.applicationState == .background
-        guard launchedForLocation || backgroundWithoutOptions,
-              (try? Self.recordingPaused()) == false else { return true }
+        guard launchedForLocation || backgroundWithoutOptions else { return true }
+        do {
+            if try Self.recordingPaused() { return true }
+        } catch {
+            TraceletSdk.shared.logger.error(
+                "relaunch: could not read the recording pause marker; recovery skipped: \(error)\n"
+                    + Thread.callStackSymbols.joined(separator: "\n")
+            )
+            return true
+        }
         if launchedForLocation {
             TraceletSdk.shared.logger.debug("Killed-state relaunch detected — calling autoResumeTracking()")
             sdk.autoResumeTracking()

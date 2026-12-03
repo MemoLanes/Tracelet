@@ -4200,6 +4200,9 @@ public final class TraceletSdk {
             } else {
                 motionDetector.start()
             }
+            if stateManager.enabled && !stateManager.isMoving && usesStationaryContinuousTracking {
+                locationEngine.setStationaryContinuousTracking(true)
+            }
             startHeartbeat()
             preventSuspendManager.start()
             startBackgroundActivitySessionIfNeeded()

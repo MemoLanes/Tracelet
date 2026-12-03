@@ -32,6 +32,7 @@ jobs:
     outputs:
       already_published: ${{ steps.release.outputs.already_published }}
       version: ${{ steps.release.outputs.version }}
+      original_run: ${{ steps.release.outputs.original_run }}
     steps:
       - uses: actions/checkout@v7
       - name: Check if this commit is already published
@@ -43,6 +44,7 @@ jobs:
           version="$(sed -n 's/^SDK_VERSION=//p' sdk/android/gradle.properties)-memolanes-${GITHUB_SHA:0:8}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           already_published=false
+          original_run=
           if [[ "$PUBLISH" == true ]]; then
             tag="v$version"
             published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -50,13 +52,29 @@ jobs:
             if [[ -n "$published" ]]; then
               echo "$tag is already published"
               already_published=true
+            else
+              existing_tag=$(git ls-remote --refs origin "refs/tags/$tag")
+              if [[ -n "$existing_tag" ]]; then
+                git fetch --no-tags origin "refs/tags/$tag"
+                if [[ "$(git rev-parse FETCH_HEAD^)" != "$GITHUB_SHA" ]]; then
+                  echo "::error::Release tag $tag belongs to a different source commit"
+                  exit 1
+                fi
+                original_run=$(git show -s --format='%(trailers:key=Release-Run,valueonly)' FETCH_HEAD)
+                if [[ ! "$original_run" =~ ^[0-9]+$ ]]; then
+                  echo "::error::Release tag $tag has no recorded build run"
+                  exit 1
+                fi
+                echo "Resuming $tag with binaries from run $original_run"
+              fi
             fi
           fi
           echo "already_published=$already_published" >> "$GITHUB_OUTPUT"
+          echo "original_run=$original_run" >> "$GITHUB_OUTPUT"
 
   ios:
     needs: preflight
-    if: needs.preflight.outputs.already_published != 'true'
+    if: needs.preflight.outputs.already_published != 'true' && needs.preflight.outputs.original_run == ''
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
@@ -112,7 +130,7 @@ jobs:
 
   android:
     needs: preflight
-    if: needs.preflight.outputs.already_published != 'true'
+    if: needs.preflight.outputs.already_published != 'true' && needs.preflight.outputs.original_run == ''
     runs-on: ubuntu-latest
     env:
       SDK_VERSION: ${{ needs.preflight.outputs.version }}
@@ -172,24 +190,44 @@ jobs:
 
   publish:
     needs: [preflight, ios, android]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+          (needs.preflight.outputs.original_run != '' ||
+           (needs.ios.result == 'success' && needs.android.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       SDK_VERSION: ${{ needs.preflight.outputs.version }}
+      ORIGINAL_RUN: ${{ needs.preflight.outputs.original_run }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
+        if: env.ORIGINAL_RUN == ''
         with:
           pattern: '*-binary'
           merge-multiple: true
           path: ${{ runner.temp }}/tracelet-assets
       - uses: actions/download-artifact@v8
+        if: env.ORIGINAL_RUN == ''
         with:
           name: bindings
           path: ${{ runner.temp }}
+      - name: Restore binaries for an existing tag
+        if: env.ORIGINAL_RUN != ''
+        run: |
+          assets="$RUNNER_TEMP/tracelet-assets"
+          for artifact in ios-binary android-binary; do
+            gh run download "$ORIGINAL_RUN" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$assets"
+          done
+          git fetch --no-tags origin "refs/tags/v$SDK_VERSION"
+          git switch --detach FETCH_HEAD
+          checksum=$(sha256sum "$assets/TraceletCore.xcframework.zip")
+          grep -F "checksum: \"${checksum%% *}\"" Package.swift
       - name: Prepare source for the release tag
+        if: env.ORIGINAL_RUN == ''
         run: |
           tag="v$SDK_VERSION"
           assets="$RUNNER_TEMP/tracelet-assets"
@@ -213,14 +251,9 @@ jobs:
             exit 0
           fi
 
-          existing_tag=$(git ls-remote --refs origin "refs/tags/$tag")
-          if [[ -n "$existing_tag" ]]; then
-            git fetch --no-tags origin "refs/tags/$tag"
-            test "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git write-tree)"
-            test "$(git rev-parse FETCH_HEAD^)" = "$GITHUB_SHA"
-          else
+          if [[ -z "$ORIGINAL_RUN" ]]; then
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m "Pin binaries for $tag"
+              commit -m "Pin binaries for $tag" -m "Release-Run: $GITHUB_RUN_ID"
             git push origin "HEAD:refs/tags/$tag"
           fi
 

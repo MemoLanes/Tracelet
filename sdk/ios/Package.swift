@@ -124,6 +124,7 @@ let package = Package(
                 // not listed here never runs, and xcodebuild still reports
                 // success — so the listing is the test, not the file.
                 "PaceFixAgeTests.swift",
+                "StationaryExitMonitorTests.swift",
                 // #361: the persistence retention caps, across the FFI boundary.
                 // Both keys were accepted and enforced by nothing after the
                 // 3.1.0 DB migration dropped the calls that implemented them.
