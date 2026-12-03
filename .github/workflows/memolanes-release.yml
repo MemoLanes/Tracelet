@@ -21,12 +21,43 @@ concurrency:
   group: memolanes-release-${{ github.sha }}
   cancel-in-progress: false
 
+env:
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      already_published: ${{ steps.release.outputs.already_published }}
+    steps:
+      - name: Check if this commit is already published
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        run: |
+          already_published=false
+          if [[ "$PUBLISH" == true ]]; then
+            tag="tracelet-$GITHUB_SHA"
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$tag\" and .draft == false) | .tag_name")
+            if [[ -n "$published" ]]; then
+              echo "$tag is already published"
+              already_published=true
+            fi
+          fi
+          echo "already_published=$already_published" >> "$GITHUB_OUTPUT"
+
   ios:
-    runs-on: macos-15-intel
+    needs: preflight
+    if: needs.preflight.outputs.already_published != 'true'
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -47,6 +78,23 @@ jobs:
           tar -cf "$RUNNER_TEMP/bindings.tar" \
             packages/tracelet_platform_interface/lib/src/rust \
             packages/tracelet_ios/ios/tracelet_ios/Sources/tracelet_ios/frb_generated.h
+      - name: Verify iOS framework slices and FFI exports
+        run: |
+          ditto -x -k "$RUNNER_TEMP/TraceletCore.xcframework.zip" "$RUNNER_TEMP/ios-verify"
+          framework="$RUNNER_TEMP/ios-verify/TraceletCore.xcframework"
+          device="$framework/ios-arm64/TraceletCore.framework/TraceletCore"
+          simulator="$framework/ios-arm64_x86_64-simulator/TraceletCore.framework/TraceletCore"
+
+          check_exports() {
+            local binary="$1" arch="$2"
+            echo "Checking $binary ($arch)"
+            xcrun nm -arch "$arch" -gU "$binary" > "$RUNNER_TEMP/tracelet-ios-symbols.txt"
+            grep -m1 '_frbgen_tracelet' "$RUNNER_TEMP/tracelet-ios-symbols.txt"
+            grep -m1 '_uniffi_tracelet_core' "$RUNNER_TEMP/tracelet-ios-symbols.txt"
+          }
+          check_exports "$device" arm64
+          check_exports "$simulator" arm64
+          check_exports "$simulator" x86_64
       - uses: actions/upload-artifact@v7
         with:
           name: ios-binary
@@ -59,6 +107,8 @@ jobs:
           if-no-files-found: error
 
   android:
+    needs: preflight
+    if: needs.preflight.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.build.outputs.version }}
@@ -67,6 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -89,6 +140,20 @@ jobs:
           publication="$RUNNER_TEMP/tracelet-maven/com/ikolvi/tracelet-sdk/$version"
           cp "$publication/tracelet-sdk-$version.aar" "$publication/tracelet-sdk-$version.module" "$RUNNER_TEMP/tracelet-android/"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Verify Android AAR slices and FFI exports
+        env:
+          SDK_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          unzip -q "$RUNNER_TEMP/tracelet-android/tracelet-sdk-$SDK_VERSION.aar" \
+            'jni/*/libtracelet_core.so' -d "$RUNNER_TEMP/android-verify"
+          llvm_nm="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            echo "Checking $abi"
+            "$llvm_nm" --dynamic --defined-only "$RUNNER_TEMP/android-verify/jni/$abi/libtracelet_core.so" \
+              > "$RUNNER_TEMP/tracelet-android-symbols.txt"
+            grep -m1 'frbgen_tracelet' "$RUNNER_TEMP/tracelet-android-symbols.txt"
+            grep -m1 'uniffi_tracelet_core' "$RUNNER_TEMP/tracelet-android-symbols.txt"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: android-binary
