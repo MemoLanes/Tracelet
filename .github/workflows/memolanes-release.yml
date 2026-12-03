@@ -8,7 +8,7 @@ on:
       publish:
         description: Publish the binaries and source tag to GitHub Releases
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
