@@ -53,7 +53,7 @@ jobs:
   ios:
     needs: preflight
     if: needs.preflight.outputs.already_published != 'true'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
