@@ -31,16 +31,20 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       already_published: ${{ steps.release.outputs.already_published }}
+      version: ${{ steps.release.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
       - name: Check if this commit is already published
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
         run: |
+          version="$(sed -n 's/^SDK_VERSION=//p' sdk/android/gradle.properties)-memolanes-${GITHUB_SHA:0:8}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           already_published=false
           if [[ "$PUBLISH" == true ]]; then
-            tag="tracelet-$GITHUB_SHA"
+            tag="v$version"
             published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
               --jq ".[] | select(.tag_name == \"$tag\" and .draft == false) | .tag_name")
             if [[ -n "$published" ]]; then
@@ -110,9 +114,8 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.already_published != 'true'
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.build.outputs.version }}
     env:
+      SDK_VERSION: ${{ needs.preflight.outputs.version }}
       NDK_VERSION: 28.2.13676358
     steps:
       - uses: actions/checkout@v7
@@ -125,7 +128,6 @@ jobs:
       - uses: android-actions/setup-android@v4.0.4
       - uses: gradle/actions/setup-gradle@v6
       - name: Build and export AAR
-        id: build
         run: |
           sdkmanager "ndk;$NDK_VERSION" "platforms;android-36"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -141,17 +143,14 @@ jobs:
           }
           GRADLE
           cd sdk/android
-          version="$(sed -n 's/^SDK_VERSION=//p' gradle.properties)-memolanes-${GITHUB_SHA:0:8}"
+          version="$SDK_VERSION"
           ./gradlew --init-script "$RUNNER_TEMP/tracelet-repositories.gradle" \
             :tracelet-sdk:publishReleasePublicationToMavenLocal \
             "-PSDK_VERSION=$version" "-Dmaven.repo.local=$RUNNER_TEMP/tracelet-maven"
           mkdir "$RUNNER_TEMP/tracelet-android"
           publication="$RUNNER_TEMP/tracelet-maven/com/ikolvi/tracelet-sdk/$version"
           cp "$publication/tracelet-sdk-$version.aar" "$publication/tracelet-sdk-$version.module" "$RUNNER_TEMP/tracelet-android/"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify Android AAR slices and FFI exports
-        env:
-          SDK_VERSION: ${{ steps.build.outputs.version }}
         run: |
           unzip -q "$RUNNER_TEMP/tracelet-android/tracelet-sdk-$SDK_VERSION.aar" \
             'jni/*/libtracelet_core.so' -d "$RUNNER_TEMP/android-verify"
@@ -170,13 +169,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [ios, android]
+    needs: [preflight, ios, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      SDK_VERSION: ${{ needs.android.outputs.version }}
+      SDK_VERSION: ${{ needs.preflight.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -190,11 +189,12 @@ jobs:
           path: ${{ runner.temp }}
       - name: Prepare source for the release tag
         run: |
-          tag="tracelet-$GITHUB_SHA"
+          tag="v$SDK_VERSION"
           assets="$RUNNER_TEMP/tracelet-assets"
           tar -xf "$RUNNER_TEMP/bindings.tar"
           python3 scripts/configure_memolanes_release.py "$assets" "$GITHUB_REPOSITORY" "$tag" "$SDK_VERSION"
-          git add Package.swift packages/tracelet_android/android/build.gradle
+          git add Package.swift packages/tracelet_android/android/build.gradle \
+            packages/tracelet{,_android,_ios,_web}/pubspec.yaml
           git add -f packages/tracelet_platform_interface/lib/src/rust \
             packages/tracelet_ios/ios/tracelet_ios/Sources/tracelet_ios/frb_generated.h
           git diff --cached --stat
@@ -202,7 +202,7 @@ jobs:
       - name: Publish source tag and binaries
         if: github.event_name == 'workflow_dispatch' && inputs.publish
         run: |
-          tag="tracelet-$GITHUB_SHA"
+          tag="v$SDK_VERSION"
           assets="$RUNNER_TEMP/tracelet-assets"
           draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq ".[] | select(.tag_name == \"$tag\") | .draft")

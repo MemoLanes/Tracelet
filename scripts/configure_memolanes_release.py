@@ -24,6 +24,21 @@ def configure(assets: Path, repository: str, tag: str, version: str) -> None:
         f'url: "{release_url}/{framework.name}",\n            checksum: "{checksum}"',
     )
 
+    # Relative dependencies resolve to the same repository and commit as the
+    # containing Git package, so the app only has to pin tracelet itself.
+    packages = Path("packages")
+    platforms = ("tracelet_android", "tracelet_ios", "tracelet_web")
+    for package in ("tracelet", *platforms):
+        dependencies = ("tracelet_platform_interface",)
+        if package == "tracelet":
+            dependencies += platforms
+        for dependency in dependencies:
+            replace_once(
+                packages / package / "pubspec.yaml",
+                rf"(?m)^  {dependency}: \S+ *$",
+                f"  {dependency}:\n    path: ../{dependency}",
+            )
+
     gradle = Path("packages/tracelet_android/android/build.gradle")
     replace_once(
         gradle,
