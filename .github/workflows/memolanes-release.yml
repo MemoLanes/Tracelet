@@ -3,6 +3,8 @@ name: MemoLanes binary release
 on:
   push:
     branches: [rebuild/github-release]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
