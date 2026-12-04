@@ -38,6 +38,15 @@ interface TraceletLocationClient {
     fun getLastLocation(onSuccess: (Location?) -> Unit, onFailure: (Exception) -> Unit)
 }
 
+/**
+ * Optional capability for a [TraceletLocationClient] to provide its preferred
+ * request interval during stationary continuous tracking. The SDK ignores
+ * non-positive values and keeps its configured interval.
+ */
+interface StationaryLocationIntervalProvider {
+    val stationaryContinuousIntervalMillis: Long
+}
+
 data class TraceletLocationRequest(
     val priority: Int,
     val intervalMillis: Long,

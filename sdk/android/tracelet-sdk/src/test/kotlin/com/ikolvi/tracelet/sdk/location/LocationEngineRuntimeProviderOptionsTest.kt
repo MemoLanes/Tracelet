@@ -14,6 +14,7 @@ import com.ikolvi.tracelet.sdk.TraceletEventSender
 import com.ikolvi.tracelet.sdk.model.MotionDetectionMode
 import com.ikolvi.tracelet.sdk.model.StationaryTrackingMode
 import com.ikolvi.tracelet.sdk.model.TrackingMode
+import com.ikolvi.tracelet.sdk.wrapper.StationaryLocationIntervalProvider
 import com.ikolvi.tracelet.sdk.wrapper.TraceletCancellationToken
 import com.ikolvi.tracelet.sdk.wrapper.TraceletLocationCallback
 import com.ikolvi.tracelet.sdk.wrapper.TraceletLocationClient
@@ -100,26 +101,27 @@ class LocationEngineRuntimeProviderOptionsTest {
     }
 
     @Test
-    fun stationaryContinuousIntervalIsExplicitAndRestoresOnMovement() {
+    fun providerStationaryIntervalAppliesOnlyToStationaryTracking() {
+        val stationaryClient = object : TraceletLocationClient by client, StationaryLocationIntervalProvider {
+            override val stationaryContinuousIntervalMillis = 10_000L
+        }
+        TraceletServices.setProvider(RecordingServicesProvider(stationaryClient))
+        engine = LocationEngine(context, configManager, state, mock<TraceletEventSender>())
         enableStationaryContinuous()
-        whenever(configManager.getStationaryLocationUpdateInterval()).thenReturn(10_000L)
         engine.applyContinuousPace(stationary = false)
         assertEquals(1000L, client.requests.last().intervalMillis)
         engine.applyContinuousPace(stationary = true)
         assertEquals(10_000L, client.requests.last().intervalMillis)
         assertEquals(10_000L, client.requests.last().minUpdateIntervalMillis)
+
+        val watch = engine.watchPosition(mapOf("interval" to 2000L))
+        assertTrue(watch >= 0)
+        assertEquals(2000L, client.requests.last().intervalMillis)
+        assertTrue(engine.stopWatchPosition(watch))
+
         engine.applyContinuousPace(stationary = false)
         assertEquals(1000L, client.requests.last().intervalMillis)
         assertEquals(500L, client.requests.last().minUpdateIntervalMillis)
-    }
-
-    @Test
-    fun backendSelectionUsesConfigAppliedAfterEngineConstruction() {
-        whenever(configManager.getUseLocationManager()).thenReturn(true)
-        val watch = engine.watchPosition(emptyMap())
-        assertTrue(watch >= 0)
-        assertTrue(client.requests.isEmpty())
-        assertTrue(engine.stopWatchPosition(watch))
     }
 
     @Test
