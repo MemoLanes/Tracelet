@@ -283,6 +283,27 @@ See the [OEM Compatibility Guide](https://github.com/Ikolvi/Tracelet/blob/main/h
 
 ## Documentation
 
+### Android stationary continuous tracking
+
+Keep recording when the device is stationary:
+
+```dart
+await tl.Tracelet.ready(tl.Config(
+  android: tl.AndroidConfig(
+    locationUpdateInterval: 1000,
+    fastestLocationUpdateInterval: 1000,
+  ),
+  motion: tl.MotionConfig(
+    stationaryTrackingMode: tl.StationaryTrackingMode.continuous,
+    stationaryPeriodicAccuracy: tl.DesiredAccuracy.low,
+  ),
+));
+```
+
+Stationary continuous tracking keeps the normal location interval. A native
+provider implementing `StationaryLocationIntervalProvider` can supply a
+different interval. Android controls actual delivery and GNSS power use.
+
 ### Kalman Filter GPS Smoothing
 
 Enable the Extended Kalman Filter to smooth GPS coordinates, eliminate jitter, and produce cleaner tracks:

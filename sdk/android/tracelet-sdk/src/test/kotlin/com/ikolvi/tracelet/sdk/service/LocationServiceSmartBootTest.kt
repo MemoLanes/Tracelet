@@ -5,6 +5,9 @@ import androidx.test.core.app.ApplicationProvider
 import com.ikolvi.tracelet.sdk.ConfigManager
 import com.ikolvi.tracelet.sdk.StateManager
 import com.ikolvi.tracelet.sdk.TraceletSdk
+import com.ikolvi.tracelet.sdk.model.SpeedMotionState
+import com.ikolvi.tracelet.sdk.model.StationaryTrackingMode
+import com.ikolvi.tracelet.sdk.model.TrackingMode
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -16,6 +19,7 @@ import org.mockito.kotlin.verify
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -72,9 +76,8 @@ class LocationServiceSmartBootTest {
         LocationService.bootLocationEngine?.destroy()
         LocationService.bootLocationEngine = null
         LocationService.bootMotionDetector = null
-        try {
-            serviceController.destroy()
-        } catch (e: Exception) {}
+        // Surface teardown failures instead of hiding a leaking service behind a passing test.
+        serviceController.destroy()
     }
 
     @Test
@@ -94,6 +97,71 @@ class LocationServiceSmartBootTest {
             LocationService.bootMotionDetector == null,
             "bootMotionDetector must not be created when tracking was explicitly stopped",
         )
+    }
+
+    @Test
+    fun `smart boot restores the stationary continuous stream`() {
+        config.setConfig(mapOf("stationaryTrackingMode" to StationaryTrackingMode.CONTINUOUS.value))
+        state.sessionTrackingMode = TrackingMode.CONTINUOUS
+        state.speedMotionState = SpeedMotionState.STATIONARY
+
+        val intent = android.content.Intent(context, LocationService::class.java).apply {
+            action = LocationService.ACTION_START
+            putExtra("boot_start", true)
+        }
+        serviceController.create().withIntent(intent).startCommand(0, 1)
+
+        val engine = assertNotNull(LocationService.bootLocationEngine)
+        assertTrue(engine.isTracking)
+        assertTrue(engine.isStationaryContinuous)
+        assertFalse(state.isMoving)
+        assertEquals(TrackingMode.CONTINUOUS, state.trackingMode)
+        assertFalse(LocationService.isStationaryTimerActive())
+    }
+
+    @Test
+    fun `native takeover preserves a moving acceleration input with stationary speed`() {
+        config.setConfig(mapOf(
+            "enableGpsTremorOverride" to false,
+            "stationaryTrackingMode" to StationaryTrackingMode.CONTINUOUS.value,
+        ))
+        state.isMoving = true
+        state.speedMotionState = SpeedMotionState.STATIONARY
+        val intent = android.content.Intent(context, LocationService::class.java).apply {
+            action = LocationService.ACTION_START
+            putExtra("boot_start", true)
+        }
+        serviceController.create().withIntent(intent).startCommand(0, 1)
+
+        val coordinator = assertNotNull(LocationService.bootSmartMotionCoordinator)
+        assertTrue(coordinator.isAccelMoving, "restoring speed must not erase the saved walking input")
+        assertFalse(coordinator.isSpeedMoving)
+        assertTrue(state.isMoving)
+        assertFalse(assertNotNull(LocationService.bootLocationEngine).isStationaryContinuous)
+    }
+
+    @Test
+    fun `smart native takeover keeps speed moving when accelerometer settles`() {
+        config.setConfig(mapOf(
+            "enableGpsTremorOverride" to false,
+            "stationaryTrackingMode" to StationaryTrackingMode.CONTINUOUS.value,
+        ))
+        state.isMoving = true
+        state.speedMotionState = SpeedMotionState.MOVING
+        val intent = android.content.Intent(context, LocationService::class.java).apply {
+            action = LocationService.ACTION_START
+            putExtra("boot_start", true)
+        }
+        serviceController.create().withIntent(intent).startCommand(0, 1)
+
+        assertNotNull(LocationService.bootMotionDetector).onMotionStateChanged?.invoke(false)
+
+        val coordinator = assertNotNull(LocationService.bootSmartMotionCoordinator)
+        assertFalse(coordinator.isAccelMoving)
+        assertTrue(coordinator.isSpeedMoving)
+        assertEquals("moving", assertNotNull(LocationService.bootSpeedMotionManager).getCurrentState())
+        assertTrue(state.isMoving)
+        assertFalse(assertNotNull(LocationService.bootLocationEngine).isStationaryContinuous)
     }
 
     @Test

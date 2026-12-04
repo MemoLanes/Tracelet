@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -29,6 +31,8 @@ import com.ikolvi.tracelet.sdk.geofence.GeofenceManager
 import com.ikolvi.tracelet.sdk.location.LocationEngine
 import com.ikolvi.tracelet.sdk.location.PeriodicLocationWorker
 import com.ikolvi.tracelet.sdk.receiver.GeofenceBroadcastReceiver
+import com.ikolvi.tracelet.sdk.model.MotionDetectionMode
+import com.ikolvi.tracelet.sdk.model.StationaryTrackingMode
 import com.ikolvi.tracelet.sdk.model.TrackingMode
 import com.ikolvi.tracelet.sdk.util.BackgroundRestrictions
 import com.ikolvi.tracelet.sdk.util.OemCompat
@@ -124,6 +128,9 @@ class LocationService : Service(), DefaultLifecycleObserver {
 
         @Volatile
         private var isRunning = false
+
+        @Volatile
+        private var activeService: LocationService? = null
 
         // ── Foreground-service health (#255) ──
         // Authoritative native foreground-service state, so Dart can distinguish
@@ -356,11 +363,6 @@ class LocationService : Service(), DefaultLifecycleObserver {
             val handler = Handler(Looper.getMainLooper())
             stationaryTimerHandler = handler
 
-            val lastLoc = engine.getLastLocation()
-            var lastLat = lastLoc?.latitude ?: Double.NaN
-            var lastLng = lastLoc?.longitude ?: Double.NaN
-            var lastTime = lastLoc?.time ?: 0L
-
             val runnable = object : Runnable {
                 override fun run() {
                     if (!state.enabled) {
@@ -373,37 +375,14 @@ class LocationService : Service(), DefaultLifecycleObserver {
                     // itself below. Letting getCurrentPosition() persist too stored the
                     // same map (same uuid) first, so the insert below failed every tick
                     // with "UNIQUE constraint failed: location_events.uuid" (#248).
+                    // getCurrentPosition already votes on the raw fix; dispatch must not vote a second time.
                     engine.getCurrentPosition(mapOf("desiredAccuracy" to accuracy, "skipCache" to true, "persist" to false)) { locationMap ->
                         if (locationMap != null) {
                             val coords = locationMap["coords"] as? Map<*, *>
-                            var speed = (coords?.get("speed") as? Number)?.toDouble() ?: 0.0
                             val lat = (coords?.get("latitude") as? Number)?.toDouble()
                             val lng = (coords?.get("longitude") as? Number)?.toDouble()
                             
-                            val now = System.currentTimeMillis()
-                            
-                            // If platform speed is 0 or missing, calculate from distance
-                            if (speed <= 0.0 && lat != null && lng != null && !lastLat.isNaN() && !lastLng.isNaN()) {
-                                val results = FloatArray(1)
-                                android.location.Location.distanceBetween(lastLat, lastLng, lat, lng, results)
-                                val distance = results[0].toDouble()
-                                val timeDelta = (now - lastTime) / 1000.0
-                                if (timeDelta > 0) {
-                                    speed = distance / timeDelta
-                                }
-                                
-                                val stationaryRadius = config.getStationaryRadius()
-                                val movingThreshold = config.getSpeedMovingThreshold()
-                                if (distance >= stationaryRadius && speed < movingThreshold) {
-                                    speed = movingThreshold + 0.1
-                                }
-                            }
-                            
                             if (lat != null && lng != null) {
-                                lastLat = lat
-                                lastLng = lng
-                                lastTime = now
-                                
                                 // Update odometer if accuracy is acceptable
                                 val accuracy = (coords?.get("accuracy") as? Number)?.toDouble() ?: 0.0
                                 val lastPeriodicLat = state.lastPeriodicLatitude
@@ -431,7 +410,6 @@ class LocationService : Service(), DefaultLifecycleObserver {
                             
                             engine.events?.sendLocation(enriched)
                             
-                            engine.speedMotionSpeedSink?.invoke(speed)
                         }
                     }
                     handler.postDelayed(this, intervalMs)
@@ -442,6 +420,7 @@ class LocationService : Service(), DefaultLifecycleObserver {
             // Fire first fix after one interval.
             handler.postDelayed(runnable, intervalMs)
             TraceletLog.debug("switchToStationaryPeriodic() — interval=${intervalMs}ms, accuracy=$accuracy")
+            updateWakelock()
         }
 
         /**
@@ -462,6 +441,16 @@ class LocationService : Service(), DefaultLifecycleObserver {
             state.isMoving = false
             state.trackingMode = com.ikolvi.tracelet.sdk.model.TrackingMode.GEOFENCES
             TraceletLog.debug("switchToStationaryGeofences() — continuous stopped, geofences active")
+            updateWakelock()
+        }
+
+        internal fun switchToStationaryContinuous(engine: LocationEngine, state: StateManager) {
+            if (!state.enabled || !engine.keepsStationaryStream) return
+            stopStationaryTimer()
+            state.isMoving = false
+            state.trackingMode = TrackingMode.CONTINUOUS
+            engine.applyContinuousPace(stationary = true)
+            updateWakelock()
         }
 
         /**
@@ -513,7 +502,7 @@ class LocationService : Service(), DefaultLifecycleObserver {
             state: StateManager,
         ) {
             stopStationaryTimer()
-            engine.start()
+            if (!engine.keepsStationaryStream || !engine.isTracking) engine.start()
             TraceletLog.lifecycle(
                 "[geofence] the evaluator has the stream for " +
                     "${EVALUATOR_STREAM_WINDOW_MS / 1000}s — the pace is unchanged " +
@@ -545,17 +534,23 @@ class LocationService : Service(), DefaultLifecycleObserver {
         }
 
         fun switchToContinuous(engine: com.ikolvi.tracelet.sdk.location.LocationEngine, state: StateManager) {
+            if (engine.keepsStationaryStream && !state.enabled) return
             stopStationaryTimer()
             // Mark state as moving so motion change events fire correctly
             state.isMoving = true
             state.trackingMode = com.ikolvi.tracelet.sdk.model.TrackingMode.CONTINUOUS
-            engine.start()
+            if (engine.keepsStationaryStream) {
+                engine.applyContinuousPace(stationary = false)
+            } else {
+                engine.start()
+            }
             // Always-on: this writes the session's pace, and a report that shows
             // `isMoving=true` on a parked device needs to name what wrote it
             // (#414).
             TraceletLog.lifecycle(
                 "boot-tracking: switching to CONTINUOUS — the pace is now moving"
             )
+            updateWakelock()
         }
 
         /**
@@ -769,6 +764,16 @@ class LocationService : Service(), DefaultLifecycleObserver {
             context.startService(intent)
         }
 
+        internal fun updateWakelock() {
+            val service = activeService ?: return
+            // Use the live service so a queued pace change cannot resurrect a stopped one.
+            if (!service.wakelockHandler.post {
+                if (activeService === service && isRunning) service.applyWakelockPolicy()
+            }) {
+                TraceletLog.warning("Could not schedule the location wakelock update")
+            }
+        }
+
         /**
          * Stops and releases the boot-mode LocationEngine.
          *
@@ -825,6 +830,7 @@ class LocationService : Service(), DefaultLifecycleObserver {
     override fun onCreate() {
         super<Service>.onCreate()
         configManager = ConfigManager.getInstance(applicationContext)
+        activeService = this
 
         // #318: wire the persistent logger before anything else runs here.
         // Touching `.logger` is what calls TraceletLog.attach(), and on a cold
@@ -964,6 +970,8 @@ class LocationService : Service(), DefaultLifecycleObserver {
                 val isBootStart = intent.getBooleanExtra(EXTRA_BOOT_START, false)
                 if (isBootStart) {
                     startBootTracking()
+                } else {
+                    applyWakelockPolicy()
                 }
             }
             ACTION_STOP -> {
@@ -1105,6 +1113,7 @@ class LocationService : Service(), DefaultLifecycleObserver {
     }
 
     override fun onDestroy() {
+        if (activeService === this) activeService = null
         // #318/#324: the pair to "service: onCreate", and at debug it was dropped at
         // every default log level. `stopRequested` is the finding: every path
         // that stands the service down deliberately clears `isRunning` first, so
@@ -1137,14 +1146,28 @@ class LocationService : Service(), DefaultLifecycleObserver {
     // OEM wakelock management
     // =========================================================================
 
-    /**
-     * Acquires an OEM-safe partial wakelock.
-     *
-     * On Huawei EMUI 9+, uses the "LocationManagerService" tag to bypass
-     * PowerGenie process killing. On other devices, uses a standard tag.
-     * The wakelock is held for the lifetime of the service to prevent
-     * aggressive OEM power managers from suspending our process.
-     */
+    private fun applyWakelockPolicy() {
+        val state = StateManager(applicationContext)
+        if (!isRunning || !state.enabled || !configManager.isForegroundServiceEnabled()) return
+
+        val isMoving = state.isMoving
+        val release = !isMoving &&
+            configManager.getMotionDetectionMode() == MotionDetectionMode.SMART &&
+            configManager.getReleaseWakelockWhenStationary() &&
+            (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)
+                ?.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION) != null
+        val wasHeld = wakeLock?.isHeld == true
+        if (release) releaseOemWakelock() else acquireOemWakelock()
+        val isHeld = wakeLock?.isHeld == true
+        if (wasHeld != isHeld) {
+            TraceletLog.lifecycle(
+                "wakelock: ${if (isHeld) "acquired" else "released"} — " +
+                    "isMoving=$isMoving stationaryMode=${configManager.getStationaryTrackingMode()}"
+            )
+        }
+    }
+
+    /** Acquires the OEM-safe lock until tracking stops or stationary release is allowed. */
     private fun acquireOemWakelock() {
         if (wakeLock?.isHeld != true) {
             wakeLock = OemCompat.acquireOemSafeWakelock(applicationContext, WAKELOCK_TIMEOUT_MS)
@@ -1215,7 +1238,10 @@ class LocationService : Service(), DefaultLifecycleObserver {
      * previously registered.
      */
     private fun startBootTracking() {
-        if (bootLocationEngine != null) return // Already tracking
+        if (bootLocationEngine != null) {
+            applyWakelockPolicy()
+            return
+        }
 
         val ctx = applicationContext
 
@@ -1343,6 +1369,7 @@ class LocationService : Service(), DefaultLifecycleObserver {
                     "separate fix caches, and a stationary switch stops only the one " +
                     "its own coordinator holds (#410)."
             )
+            applyWakelockPolicy()
             return
         }
 
@@ -1410,7 +1437,11 @@ class LocationService : Service(), DefaultLifecycleObserver {
                     // which genuinely needs continuous GPS for in-app proximity
                     // detection.
                     val engine = LocationEngine(ctx, config, state, eventSender)
-                    engine.start()
+                    if (engine.keepsStationaryStream && !state.isMoving) {
+                        switchToStationaryContinuous(engine, state)
+                    } else {
+                        engine.start()
+                    }
                     bootLocationEngine = engine
                     TraceletLog.debug("Boot-mode native tracking started (trackingMode=$trackingMode)")
                     startBootHeartbeat(config, engine, eventSender)
@@ -1463,6 +1494,13 @@ class LocationService : Service(), DefaultLifecycleObserver {
                                     eventSender.sendMotionChange(locMap)
                                 }
                             }
+                            override fun switchToStationaryContinuous() {
+                                if (!engine.keepsStationaryStream) return
+                                LocationService.switchToStationaryContinuous(engine, state)
+                                val locMap = engine.getLastLocation()?.let { engine.enrichLocation(it, "motionchange") }
+                                    ?: mapOf("is_moving" to false)
+                                eventSender.sendMotionChange(locMap)
+                            }
                         },
                     )
                     smm.start()
@@ -1474,12 +1512,15 @@ class LocationService : Service(), DefaultLifecycleObserver {
                     // the appropriate stationary tracking mode.
                     if (state.speedMotionState == com.ikolvi.tracelet.sdk.model.SpeedMotionState.STATIONARY) {
                         when (config.getStationaryTrackingMode()) {
-                            com.ikolvi.tracelet.sdk.model.StationaryTrackingMode.GEOFENCES -> LocationService.switchToStationaryGeofences(engine, state, config)
-                            else -> LocationService.switchToStationaryPeriodic(engine, config, state)
+                            StationaryTrackingMode.GEOFENCES -> LocationService.switchToStationaryGeofences(engine, state, config)
+                            StationaryTrackingMode.PERIODIC -> LocationService.switchToStationaryPeriodic(engine, config, state)
+                            StationaryTrackingMode.CONTINUOUS -> switchToStationaryContinuous(engine, state)
                         }
                         TraceletLog.debug("Restored stationary mode from persisted speed state")
                     }
                 } else if (motionMode == com.ikolvi.tracelet.sdk.model.MotionDetectionMode.SMART) {
+                    // Restoring speed may park the session before the acceleration input is restored.
+                    val restoredMoving = state.isMoving
                     val detector = com.ikolvi.tracelet.sdk.motion.MotionDetector(
                         ctx, config, state, eventSender, sdk.logger
                     )
@@ -1502,6 +1543,9 @@ class LocationService : Service(), DefaultLifecycleObserver {
                             override fun switchToStationaryGeofences() {
                                 bootSmartMotionCoordinator?.onSpeedStateChange(false)
                             }
+                            override fun switchToStationaryContinuous() {
+                                bootSmartMotionCoordinator?.onSpeedStateChange(false)
+                            }
                         }
                     )
                     smm.start()
@@ -1514,9 +1558,9 @@ class LocationService : Service(), DefaultLifecycleObserver {
                     // Sync restored states to the coordinator so it doesn't default to true/false blindly
                     val restoredSpeedMoving = state.speedMotionState == com.ikolvi.tracelet.sdk.model.SpeedMotionState.MOVING || 
                                               state.speedMotionState == com.ikolvi.tracelet.sdk.model.SpeedMotionState.SLOWING
-                    TraceletLog.debug("Boot SMART: restoring coordinator — speedMoving=$restoredSpeedMoving (speedState=${state.speedMotionState}), accelMoving=${state.isMoving}")
+                    TraceletLog.debug("Boot SMART: restoring coordinator — speedMoving=$restoredSpeedMoving (speedState=${state.speedMotionState}), accelMoving=$restoredMoving")
                     val speedAction = coordinator.onSpeedStateChange(restoredSpeedMoving)
-                    val accelAction = coordinator.onAccelStateChange(state.isMoving)
+                    val accelAction = coordinator.onAccelStateChange(restoredMoving)
                     TraceletLog.debug("Boot SMART: coordinator restored — speedAction=$speedAction, accelAction=$accelAction, isAccelMoving=${coordinator.isAccelMoving}, isSpeedMoving=${coordinator.isSpeedMoving}")
                     
                     // CRITICAL FIX: If the persisted state was STATIONARY but the engine
@@ -1525,8 +1569,12 @@ class LocationService : Service(), DefaultLifecycleObserver {
                     // engine to the correct mode. The coordinator's syncCurrentMode()
                     // only updates internal Rust state, not the actual native engine.
                     if (!restoredSpeedMoving && !state.isMoving && trackingMode != TrackingMode.PERIODIC) {
-                        TraceletLog.debug("Boot SMART: persisted state is STATIONARY but engine started in continuous — switching engine to stationary periodic")
-                        LocationService.switchToStationaryPeriodic(engine, config, state)
+                        if (engine.keepsStationaryStream) {
+                            switchToStationaryContinuous(engine, state)
+                        } else if (config.getStationaryTrackingMode() != StationaryTrackingMode.CONTINUOUS) {
+                            TraceletLog.debug("Boot SMART: persisted state is STATIONARY but engine started in continuous — switching engine to stationary periodic")
+                            LocationService.switchToStationaryPeriodic(engine, config, state)
+                        }
                     }
 
                     detector.onMotionStateChanged = { isMoving ->
@@ -1538,18 +1586,19 @@ class LocationService : Service(), DefaultLifecycleObserver {
                             "motion (killed-state, smart): isMoving=$isMoving"
                         )
 
-                        // Call coordinator first so it can switch the engine state (e.g. engine.start())
-                        // This prevents engine.start() from overwriting forcePersistNextFilteredLocation to false.
-                        bootSpeedMotionManager?.onManualPaceChange(isMoving)
                         val action = coordinator.onAccelStateChange(isMoving)
+                        // A still accelerometer must not reset the independent speed input in a moving car.
+                        if (action == uniffi.tracelet_core.CoordinatorAction.SWITCH_TO_CONTINUOUS) {
+                            bootSpeedMotionManager?.onManualPaceChange(true)
+                        }
                         TraceletLog.debug("Boot SMART: coordinator accelAction=$action, isAccelMoving=${coordinator.isAccelMoving}, isSpeedMoving=${coordinator.isSpeedMoving}")
                         
-                        // Fire event to Dart / headless so UI and listeners know about the pace change
+                        // Report the combined pace: a stationary sensor can coexist with vehicle speed.
                         val locMap = engine.getLastLocation()?.let { 
                             engine.enrichLocation(it, "motionchange").toMutableMap().apply { 
-                                put("is_moving", isMoving) 
+                                put("is_moving", state.isMoving)
                             } 
-                        } ?: mutableMapOf<String, Any?>("is_moving" to isMoving)
+                        } ?: mutableMapOf<String, Any?>("is_moving" to state.isMoving)
                         eventSender.sendMotionChange(locMap)
                         
                         // Force persist the location to ensure the server receives the pace change event
@@ -1734,6 +1783,7 @@ class LocationService : Service(), DefaultLifecycleObserver {
                 stopSelf()
                 isRunning = false
             }
+            applyWakelockPolicy()
         }
 
     /**
@@ -1831,6 +1881,17 @@ class LocationService : Service(), DefaultLifecycleObserver {
      * would risk tearing down a correct session.
      */
     private fun reconcileBootTrackingMode(config: ConfigManager, engine: LocationEngine) {
+        if (engine.keepsStationaryStream) {
+            val state = StateManager(applicationContext)
+            val coordinator = bootSmartMotionCoordinator
+            val isMoving = coordinator?.let { it.isAccelMoving || it.isSpeedMoving } ?: state.isMoving
+            val wantsStationary = !isMoving
+            if (wantsStationary != engine.isStationaryContinuous || !engine.isTracking) {
+                if (isMoving) switchToContinuous(engine, state) else switchToStationaryContinuous(engine, state)
+                coordinator?.syncCurrentMode()
+            }
+            return
+        }
         if (config.getStationaryTrackingMode() ==
             com.ikolvi.tracelet.sdk.model.StationaryTrackingMode.GEOFENCES
         ) {
