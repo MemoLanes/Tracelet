@@ -89,6 +89,47 @@ Critical operations that run on **every GPS fix** (1 Hz) must complete in < 1ms 
 
 ## Results History
 
+### 2026-12-07 — Commit 765f722b
+
+**Environment:** Dart 3.14.2, ubuntu-latest (CI)
+
+| Benchmark | ops/sec | µs/op |
+|---|---:|---:|
+| schedule_parse | 3571428 | 0.28 |
+| schedule_matches | 117096 | 8.54 |
+| schedule_isWithin_5_entries | 105485 | 9.48 |
+| location_fromMap | 1960784 | 0.51 |
+| location_toMap | 787401 | 1.27 |
+| location_fromMap_toMap_roundtrip | 578034 | 1.73 |
+| location_copyWithCoords | 14285714 | 0.07 |
+| geofence_fromMap_circular | 5555555 | 0.18 |
+| geofence_fromMap_polygon | 2000000 | 0.50 |
+| carbon_trip_100_locations | 119474 | 8.37 |
+| carbon_onLocation | 5000000 | 0.20 |
+| carbon_setActivity | 11111111 | 0.09 |
+| carbon_cumulative_report | 3125000 | 0.32 |
+| persist_decider_location | 25000000 | 0.04 |
+| persist_decider_geofence | 25000000 | 0.04 |
+| config_fromMap | 680272 | 1.47 |
+| config_toMap | 833333 | 1.20 |
+| config_roundtrip | 362318 | 2.76 |
+| state_fromMap | 632911 | 1.58 |
+| state_toMap | 671140 | 1.49 |
+| route_context_toMap | 3703703 | 0.27 |
+| route_context_fromMap | 2857142 | 0.35 |
+| route_context_roundtrip | 1724137 | 0.58 |
+| sync_body_context_toMap_50 | 7142857 | 0.14 |
+| sync_body_context_fromMap_50 | 27878 | 35.87 |
+| http_config_ssl_toMap | 7142857 | 0.14 |
+| http_config_ssl_fromMap | 3448275 | 0.29 |
+| http_config_ssl_roundtrip | 2631578 | 0.38 |
+| battery_budget_single_sample | 27929953 | 0.04 |
+| smart_motion_speed_change | 28079307 | 0.04 |
+| battery_budget_heavy_drain | 1158881 | 0.86 |
+| smart_motion_accel_change | 28564005 | 0.04 |
+| battery_budget_60_samples | 2266379 | 0.44 |
+
+
 ### 2026-11-12 — Commit 57cae446
 
 **Environment:** Dart 3.14.0, ubuntu-latest (CI)
@@ -2096,46 +2137,5 @@ Critical operations that run on **every GPS fix** (1 Hz) must complete in < 1ms 
 | battery_budget_heavy_drain | 661752 | 1.51 |
 | smart_motion_accel_change | 21722712 | 0.05 |
 | smart_motion_speed_change | 21923056 | 0.05 |
-
-
-### 2026-08-08 — Commit f83f301f
-
-**Environment:** Dart 3.12.2, ubuntu-latest (CI)
-
-| Benchmark | ops/sec | µs/op |
-|---|---:|---:|
-| schedule_parse | 2702702 | 0.37 |
-| schedule_matches | 83612 | 11.96 |
-| schedule_isWithin_5_entries | 76219 | 13.12 |
-| location_fromMap | 1388888 | 0.72 |
-| location_toMap | 621118 | 1.61 |
-| location_fromMap_toMap_roundtrip | 448430 | 2.23 |
-| location_copyWithCoords | 8333333 | 0.12 |
-| geofence_fromMap_circular | 4000000 | 0.25 |
-| geofence_fromMap_polygon | 1515151 | 0.66 |
-| carbon_trip_100_locations | 87719 | 11.40 |
-| carbon_onLocation | 4000000 | 0.25 |
-| carbon_setActivity | 9090909 | 0.11 |
-| carbon_cumulative_report | 2500000 | 0.40 |
-| persist_decider_location | 14285714 | 0.07 |
-| persist_decider_geofence | 14285714 | 0.07 |
-| config_fromMap | 343642 | 2.91 |
-| config_toMap | 106609 | 9.38 |
-| config_roundtrip | 81366 | 12.29 |
-| state_fromMap | 331125 | 3.02 |
-| state_toMap | 103412 | 9.67 |
-| route_context_toMap | 2702702 | 0.37 |
-| route_context_fromMap | 2083333 | 0.48 |
-| route_context_roundtrip | 1298701 | 0.77 |
-| sync_body_context_toMap_50 | 6666666 | 0.15 |
-| sync_body_context_fromMap_50 | 21584 | 46.33 |
-| http_config_ssl_toMap | 689655 | 1.45 |
-| http_config_ssl_fromMap | 2380952 | 0.42 |
-| http_config_ssl_roundtrip | 552486 | 1.81 |
-| smart_motion_accel_change | 22161728 | 0.05 |
-| battery_budget_single_sample | 22041407 | 0.05 |
-| smart_motion_speed_change | 21927621 | 0.05 |
-| battery_budget_60_samples | 1289365 | 0.78 |
-| battery_budget_heavy_drain | 663243 | 1.51 |
 
 
