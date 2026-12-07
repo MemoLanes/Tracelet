@@ -4,6 +4,7 @@ import android.os.Looper
 import com.ikolvi.tracelet.sdk.ConfigManager
 import com.ikolvi.tracelet.sdk.StateManager
 import com.ikolvi.tracelet.sdk.TraceletEventSender
+import com.ikolvi.tracelet.sdk.model.StationaryTrackingMode
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,7 +49,7 @@ class SpeedMotionManagerTest {
     private fun configure(
         movingThreshold: Double = 1.5,
         stationaryDelaySeconds: Int = 4,
-        stationaryMode: String = "periodic",
+        stationaryMode: StationaryTrackingMode = StationaryTrackingMode.PERIODIC,
         wakeConfirmCount: Int = 1,
     ) {
         config.setConfig(
@@ -57,13 +58,69 @@ class SpeedMotionManagerTest {
                     "motionDetectionMode" to "speed",
                     "speedMovingThreshold" to movingThreshold,
                     "speedStationaryDelay" to stationaryDelaySeconds,
-                    "stationaryTrackingMode" to if (stationaryMode == "geofences") 1 else 0,
+                    "stationaryTrackingMode" to stationaryMode.value,
                     "speedWakeConfirmCount" to wakeConfirmCount,
                 )
             )
         )
         manager = SpeedMotionManager(config, state, events, callback)
         manager.start()
+    }
+
+    @Test
+    fun `smart speed countdown does not overwrite the combined moving state`() {
+        configure(stationaryDelaySeconds = 1)
+        config.setConfig(mapOf("motionDetectionMode" to 2))
+        state.isMoving = true
+
+        manager.onLocation(0.0)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+
+        assertEquals("stationary", manager.getCurrentState())
+        assertTrue(state.isMoving, "only the Smart coordinator owns the combined pace")
+    }
+
+    @Test
+    fun `default moving threshold wakes at low vehicle speed`() {
+        state.speedMotionState = com.ikolvi.tracelet.sdk.model.SpeedMotionState.STATIONARY
+        config.setConfig(mapOf("motion" to mapOf("motionDetectionMode" to "speed", "speedWakeConfirmCount" to 3)))
+        assertEquals(0.9, config.getSpeedMovingThreshold(), 0.001)
+        manager = SpeedMotionManager(config, state, events, callback)
+        manager.start()
+        repeat(2) { manager.onLocation(1.2) }
+        assertEquals("stationary", manager.getCurrentState())
+        manager.onLocation(1.2)
+        assertEquals("moving", manager.getCurrentState())
+    }
+
+    @Test
+    fun `restored partial wake confirmation does not count old fixes`() {
+        state.speedMotionState = com.ikolvi.tracelet.sdk.model.SpeedMotionState.STATIONARY
+        state.speedWakeCount = 2
+        configure(wakeConfirmCount = 3)
+        manager.onLocation(3.0)
+        manager.onLocation(3.0)
+        assertEquals("stationary", manager.getCurrentState())
+        manager.onLocation(3.0)
+        assertEquals("moving", manager.getCurrentState())
+    }
+
+    @Test
+    fun `unknown speed reuses slowing timer and cannot keep resetting it`() {
+        configure(stationaryDelaySeconds = 4, wakeConfirmCount = 3)
+        manager.onLocation(-1.0)
+        assertEquals("slowing", manager.getCurrentState())
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(2))
+        manager.onLocation(Double.NaN)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(2))
+        assertEquals("stationary", manager.getCurrentState())
+        manager.onLocation(2.0)
+        manager.onLocation(-1.0)
+        manager.onLocation(2.0)
+        manager.onLocation(2.0)
+        assertEquals("stationary", manager.getCurrentState())
+        manager.onLocation(2.0)
+        assertEquals("moving", manager.getCurrentState())
     }
 
     // =========================================================================
@@ -202,7 +259,7 @@ class SpeedMotionManagerTest {
 
     @Test
     fun `STATIONARY invokes switchToStationaryGeofences when configured`() {
-        configure(stationaryDelaySeconds = 2, stationaryMode = "geofences")
+        configure(stationaryDelaySeconds = 2, stationaryMode = StationaryTrackingMode.GEOFENCES)
 
         manager.onLocation(5.0)
         manager.onLocation(0.1)
@@ -215,6 +272,18 @@ class SpeedMotionManagerTest {
 
         val lastEvent = events.speedMotionEvents.last()
         assertEquals(1, lastEvent["trackingMode"]) // GEOFENCES
+    }
+
+    @Test
+    fun `stationary continuous reports the continuous tracking mode`() {
+        configure(stationaryMode = StationaryTrackingMode.CONTINUOUS)
+
+        manager.onManualPaceChange(false)
+
+        assertTrue(callback.switchedToStationaryContinuous)
+        assertFalse(callback.switchedToStationaryPeriodic)
+        assertFalse(callback.switchedToStationaryGeofences)
+        assertEquals(0, events.speedMotionEvents.last()["trackingMode"])
     }
 
     // =========================================================================
@@ -507,9 +576,11 @@ class SpeedMotionManagerTest {
         var switchedToContinuous = false
         var switchedToStationaryPeriodic = false
         var switchedToStationaryGeofences = false
+        var switchedToStationaryContinuous = false
 
         override fun switchToContinuous() { switchedToContinuous = true }
         override fun switchToStationaryPeriodic() { switchedToStationaryPeriodic = true }
         override fun switchToStationaryGeofences() { switchedToStationaryGeofences = true }
+        override fun switchToStationaryContinuous() { switchedToStationaryContinuous = true }
     }
 }

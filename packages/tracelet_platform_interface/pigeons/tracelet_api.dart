@@ -26,7 +26,7 @@ enum TlTrackingMode { location, geofences, periodic }
 
 enum TlMotionDetectionMode { accelerometer, speed, smart }
 
-enum TlStationaryTrackingMode { periodic, geofences }
+enum TlStationaryTrackingMode { periodic, geofences, continuous }
 
 enum TlGeofenceAction { enter, exit, dwell }
 
@@ -418,6 +418,8 @@ class TlMotionConfig {
     this.shakeThreshold,
     this.stillThreshold,
     this.stillSampleCount,
+    this.enableGpsTremorOverride,
+    this.stationaryExitDistanceMeters,
   });
   final int? stopTimeout;
   final int? motionTriggerDelay;
@@ -441,6 +443,9 @@ class TlMotionConfig {
   final int? stationaryPeriodicInterval;
   final TlDesiredAccuracy? stationaryPeriodicAccuracy;
   final int? speedWakeConfirmCount;
+  /// Appended to preserve wire indexes; null keeps native compatibility defaults.
+  final bool? enableGpsTremorOverride;
+  final double? stationaryExitDistanceMeters;
 }
 
 class TlGeofenceConfig {

@@ -709,8 +709,13 @@ class ConfigManager(context: Context) {
     fun getStationaryPeriodicAccuracy(): Int =
         getInt("stationaryPeriodicAccuracy", DEFAULT_STATIONARY_PERIODIC_ACCURACY)
 
+    fun getStationaryExitDistanceMeters(): Double = getDouble("stationaryExitDistanceMeters", 0.0)
+
     fun getSpeedWakeConfirmCount(): Int =
         getInt("speedWakeConfirmCount", DEFAULT_SPEED_WAKE_CONFIRM_COUNT)
+
+    // Preserve legacy behavior unless the app explicitly opts into independent Smart inputs.
+    fun getEnableGpsTremorOverride(): Boolean = getBool("enableGpsTremorOverride", true)
 
     // ---------------------------------------------------------------------------
     // Typed Getters (GeofenceConfig)

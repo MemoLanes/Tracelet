@@ -235,7 +235,8 @@ enum class TlMotionDetectionMode(val raw: Int) {
 
 enum class TlStationaryTrackingMode(val raw: Int) {
   PERIODIC(0),
-  GEOFENCES(1);
+  GEOFENCES(1),
+  CONTINUOUS(2);
 
   companion object {
     fun ofRaw(raw: Int): TlStationaryTrackingMode? {
@@ -1250,7 +1251,10 @@ data class TlMotionConfig (
   val stationaryTrackingMode: TlStationaryTrackingMode? = null,
   val stationaryPeriodicInterval: Long? = null,
   val stationaryPeriodicAccuracy: TlDesiredAccuracy? = null,
-  val speedWakeConfirmCount: Long? = null
+  val speedWakeConfirmCount: Long? = null,
+  /** Appended to preserve wire indexes; null keeps native compatibility defaults. */
+  val enableGpsTremorOverride: Boolean? = null,
+  val stationaryExitDistanceMeters: Double? = null
 )
  {
   companion object {
@@ -1277,7 +1281,9 @@ data class TlMotionConfig (
       val stationaryPeriodicInterval = pigeonVar_list[19] as Long?
       val stationaryPeriodicAccuracy = pigeonVar_list[20] as TlDesiredAccuracy?
       val speedWakeConfirmCount = pigeonVar_list[21] as Long?
-      return TlMotionConfig(stopTimeout, motionTriggerDelay, disableMotionActivityUpdates, isMoving, activityRecognitionInterval, minimumActivityRecognitionConfidence, disableStopDetection, stopDetectionDelay, stopOnStationary, activityTypes, stationaryRadius, useSignificantChangesOnly, shakeThreshold, stillThreshold, stillSampleCount, motionDetectionMode, speedMovingThreshold, speedStationaryDelay, stationaryTrackingMode, stationaryPeriodicInterval, stationaryPeriodicAccuracy, speedWakeConfirmCount)
+      val enableGpsTremorOverride = pigeonVar_list[22] as Boolean?
+      val stationaryExitDistanceMeters = pigeonVar_list[23] as Double?
+      return TlMotionConfig(stopTimeout, motionTriggerDelay, disableMotionActivityUpdates, isMoving, activityRecognitionInterval, minimumActivityRecognitionConfidence, disableStopDetection, stopDetectionDelay, stopOnStationary, activityTypes, stationaryRadius, useSignificantChangesOnly, shakeThreshold, stillThreshold, stillSampleCount, motionDetectionMode, speedMovingThreshold, speedStationaryDelay, stationaryTrackingMode, stationaryPeriodicInterval, stationaryPeriodicAccuracy, speedWakeConfirmCount, enableGpsTremorOverride, stationaryExitDistanceMeters)
     }
   }
   fun toList(): List<Any?> {
@@ -1304,6 +1310,8 @@ data class TlMotionConfig (
       stationaryPeriodicInterval,
       stationaryPeriodicAccuracy,
       speedWakeConfirmCount,
+      enableGpsTremorOverride,
+      stationaryExitDistanceMeters,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -1314,7 +1322,7 @@ data class TlMotionConfig (
       return true
     }
     val other = other as TlMotionConfig
-    return TraceletApiPigeonUtils.deepEquals(this.stopTimeout, other.stopTimeout) && TraceletApiPigeonUtils.deepEquals(this.motionTriggerDelay, other.motionTriggerDelay) && TraceletApiPigeonUtils.deepEquals(this.disableMotionActivityUpdates, other.disableMotionActivityUpdates) && TraceletApiPigeonUtils.deepEquals(this.isMoving, other.isMoving) && TraceletApiPigeonUtils.deepEquals(this.activityRecognitionInterval, other.activityRecognitionInterval) && TraceletApiPigeonUtils.deepEquals(this.minimumActivityRecognitionConfidence, other.minimumActivityRecognitionConfidence) && TraceletApiPigeonUtils.deepEquals(this.disableStopDetection, other.disableStopDetection) && TraceletApiPigeonUtils.deepEquals(this.stopDetectionDelay, other.stopDetectionDelay) && TraceletApiPigeonUtils.deepEquals(this.stopOnStationary, other.stopOnStationary) && TraceletApiPigeonUtils.deepEquals(this.activityTypes, other.activityTypes) && TraceletApiPigeonUtils.deepEquals(this.stationaryRadius, other.stationaryRadius) && TraceletApiPigeonUtils.deepEquals(this.useSignificantChangesOnly, other.useSignificantChangesOnly) && TraceletApiPigeonUtils.deepEquals(this.shakeThreshold, other.shakeThreshold) && TraceletApiPigeonUtils.deepEquals(this.stillThreshold, other.stillThreshold) && TraceletApiPigeonUtils.deepEquals(this.stillSampleCount, other.stillSampleCount) && TraceletApiPigeonUtils.deepEquals(this.motionDetectionMode, other.motionDetectionMode) && TraceletApiPigeonUtils.deepEquals(this.speedMovingThreshold, other.speedMovingThreshold) && TraceletApiPigeonUtils.deepEquals(this.speedStationaryDelay, other.speedStationaryDelay) && TraceletApiPigeonUtils.deepEquals(this.stationaryTrackingMode, other.stationaryTrackingMode) && TraceletApiPigeonUtils.deepEquals(this.stationaryPeriodicInterval, other.stationaryPeriodicInterval) && TraceletApiPigeonUtils.deepEquals(this.stationaryPeriodicAccuracy, other.stationaryPeriodicAccuracy) && TraceletApiPigeonUtils.deepEquals(this.speedWakeConfirmCount, other.speedWakeConfirmCount)
+    return TraceletApiPigeonUtils.deepEquals(this.stopTimeout, other.stopTimeout) && TraceletApiPigeonUtils.deepEquals(this.motionTriggerDelay, other.motionTriggerDelay) && TraceletApiPigeonUtils.deepEquals(this.disableMotionActivityUpdates, other.disableMotionActivityUpdates) && TraceletApiPigeonUtils.deepEquals(this.isMoving, other.isMoving) && TraceletApiPigeonUtils.deepEquals(this.activityRecognitionInterval, other.activityRecognitionInterval) && TraceletApiPigeonUtils.deepEquals(this.minimumActivityRecognitionConfidence, other.minimumActivityRecognitionConfidence) && TraceletApiPigeonUtils.deepEquals(this.disableStopDetection, other.disableStopDetection) && TraceletApiPigeonUtils.deepEquals(this.stopDetectionDelay, other.stopDetectionDelay) && TraceletApiPigeonUtils.deepEquals(this.stopOnStationary, other.stopOnStationary) && TraceletApiPigeonUtils.deepEquals(this.activityTypes, other.activityTypes) && TraceletApiPigeonUtils.deepEquals(this.stationaryRadius, other.stationaryRadius) && TraceletApiPigeonUtils.deepEquals(this.useSignificantChangesOnly, other.useSignificantChangesOnly) && TraceletApiPigeonUtils.deepEquals(this.shakeThreshold, other.shakeThreshold) && TraceletApiPigeonUtils.deepEquals(this.stillThreshold, other.stillThreshold) && TraceletApiPigeonUtils.deepEquals(this.stillSampleCount, other.stillSampleCount) && TraceletApiPigeonUtils.deepEquals(this.motionDetectionMode, other.motionDetectionMode) && TraceletApiPigeonUtils.deepEquals(this.speedMovingThreshold, other.speedMovingThreshold) && TraceletApiPigeonUtils.deepEquals(this.speedStationaryDelay, other.speedStationaryDelay) && TraceletApiPigeonUtils.deepEquals(this.stationaryTrackingMode, other.stationaryTrackingMode) && TraceletApiPigeonUtils.deepEquals(this.stationaryPeriodicInterval, other.stationaryPeriodicInterval) && TraceletApiPigeonUtils.deepEquals(this.stationaryPeriodicAccuracy, other.stationaryPeriodicAccuracy) && TraceletApiPigeonUtils.deepEquals(this.speedWakeConfirmCount, other.speedWakeConfirmCount) && TraceletApiPigeonUtils.deepEquals(this.enableGpsTremorOverride, other.enableGpsTremorOverride) && TraceletApiPigeonUtils.deepEquals(this.stationaryExitDistanceMeters, other.stationaryExitDistanceMeters)
   }
 
   override fun hashCode(): Int {
@@ -1341,6 +1349,8 @@ data class TlMotionConfig (
     result = 31 * result + TraceletApiPigeonUtils.deepHash(this.stationaryPeriodicInterval)
     result = 31 * result + TraceletApiPigeonUtils.deepHash(this.stationaryPeriodicAccuracy)
     result = 31 * result + TraceletApiPigeonUtils.deepHash(this.speedWakeConfirmCount)
+    result = 31 * result + TraceletApiPigeonUtils.deepHash(this.enableGpsTremorOverride)
+    result = 31 * result + TraceletApiPigeonUtils.deepHash(this.stationaryExitDistanceMeters)
     return result
   }
 }

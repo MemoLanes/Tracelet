@@ -1906,6 +1906,8 @@ class MotionConfig {
     int? stationaryPeriodicInterval,
     DesiredAccuracy? stationaryPeriodicAccuracy,
     int? speedWakeConfirmCount,
+    bool? enableGpsTremorOverride,
+    double? stationaryExitDistanceMeters,
   }) : _stopTimeout = stopTimeout,
        _motionTriggerDelay = motionTriggerDelay,
        _disableMotionActivityUpdates = disableMotionActivityUpdates,
@@ -1929,6 +1931,8 @@ class MotionConfig {
        _stationaryPeriodicInterval = stationaryPeriodicInterval,
        _stationaryPeriodicAccuracy = stationaryPeriodicAccuracy,
        _speedWakeConfirmCount = speedWakeConfirmCount,
+       _enableGpsTremorOverride = enableGpsTremorOverride,
+       _stationaryExitDistanceMeters = stationaryExitDistanceMeters,
        // The bounds constrain only values the caller actually supplied — an
        // unset field carries no value to validate (#321).
        assert(
@@ -2038,6 +2042,13 @@ class MotionConfig {
       speedWakeConfirmCount: map.containsKey('speedWakeConfirmCount')
           ? ensureInt(map['speedWakeConfirmCount'], fallback: 1)
           : null,
+      stationaryExitDistanceMeters:
+          map.containsKey('stationaryExitDistanceMeters')
+          ? ensureDouble(map['stationaryExitDistanceMeters'], fallback: 0)
+          : null,
+      enableGpsTremorOverride: map.containsKey('enableGpsTremorOverride')
+          ? ensureBool(map['enableGpsTremorOverride'], fallback: true)
+          : null,
     );
   }
 
@@ -2063,6 +2074,8 @@ class MotionConfig {
   final int? _stationaryPeriodicInterval;
   final DesiredAccuracy? _stationaryPeriodicAccuracy;
   final int? _speedWakeConfirmCount;
+  final bool? _enableGpsTremorOverride;
+  final double? _stationaryExitDistanceMeters;
   final double? _shakeThreshold;
   final double? _stillThreshold;
   final int? _stillSampleCount;
@@ -2221,7 +2234,8 @@ class MotionConfig {
   /// a mode switch. Defaults to `180` (3 minutes).
   int get speedStationaryDelay => _speedStationaryDelay ?? 180;
 
-  /// [Speed mode] Tracking mode to enter when stationary.
+  /// Tracking mode to enter when stationary in [MotionDetectionMode.speed]
+  /// or [MotionDetectionMode.smart].
   ///
   /// - [StationaryTrackingMode.periodic] (default): schedule one-shot
   ///   fixes at [stationaryPeriodicInterval] seconds. GPS radio is off
@@ -2229,6 +2243,9 @@ class MotionConfig {
   /// - [StationaryTrackingMode.geofences]: stop continuous tracking and
   ///   rely on existing geofence monitoring. Wake speed is evaluated on
   ///   any geofence-triggered fix.
+  /// - [StationaryTrackingMode.continuous]: keep continuous updates and
+  ///   allow [stationaryPeriodicAccuracy] to lower the requested accuracy
+  ///   until motion resumes.
   StationaryTrackingMode get stationaryTrackingMode =>
       _stationaryTrackingMode ?? StationaryTrackingMode.periodic;
 
@@ -2240,7 +2257,11 @@ class MotionConfig {
   /// — no `SCHEDULE_EXACT_ALARM` permission is required.
   int get stationaryPeriodicInterval => _stationaryPeriodicInterval ?? 120;
 
-  /// [Speed mode] Desired accuracy for periodic stationary fixes.
+  /// [Speed mode] Desired accuracy for stationary fixes in
+  /// [StationaryTrackingMode.periodic] or [StationaryTrackingMode.continuous].
+  ///
+  /// Continuous mode uses this value when it is coarser than the normal
+  /// request.
   ///
   /// Should be [DesiredAccuracy.high] so that the GPS speed value is
   /// reliable for wake detection. If set to a lower accuracy, consider
@@ -2249,15 +2270,27 @@ class MotionConfig {
   DesiredAccuracy get stationaryPeriodicAccuracy =>
       _stationaryPeriodicAccuracy ?? DesiredAccuracy.high;
 
-  /// [Speed mode] Number of consecutive periodic fixes with
-  /// `speed >= speedMovingThreshold` required before transitioning back
-  /// to continuous tracking.
+  /// [Speed mode] Number of consecutive stationary fixes with
+  /// `speed >= speedMovingThreshold` required before transitioning to moving.
   ///
   /// `1` (default) gives instant wake and is safe when
   /// [stationaryPeriodicAccuracy] is [DesiredAccuracy.high] because true
   /// GPS speed is jitter-free. Increase to `3+` if you lower the
   /// stationary accuracy.
   int get speedWakeConfirmCount => _speedWakeConfirmCount ?? 1;
+
+  /// In smart mode, lets a fresh, valid speed at or below 0.15 m/s override
+  /// a moving accelerometer when the speed machine declares stationary.
+  /// Defaults to `true` for compatibility. Set to `false` to require both
+  /// motion sources to report stationary independently; this can delay parking
+  /// while the phone is being held or shaken.
+  bool get enableGpsTremorOverride => _enableGpsTremorOverride ?? true;
+
+  /// Displacement threshold in meters for waking continuous SMART tracking
+  /// from stationary mode. The distance from the last accurate moving fix is
+  /// reduced by both fixes' horizontal accuracies.
+  /// Zero disables stationary exit recovery.
+  double get stationaryExitDistanceMeters => _stationaryExitDistanceMeters ?? 0;
 
   /// Parses [MotionDetectionMode] from a String name or int index.
   static MotionDetectionMode _parseMotionDetectionMode(Object? raw) {
@@ -2284,11 +2317,8 @@ class MotionConfig {
         orElse: () => StationaryTrackingMode.periodic,
       );
     }
-    if (raw is int) {
-      return StationaryTrackingMode.values[raw.clamp(
-        0,
-        StationaryTrackingMode.values.length - 1,
-      )];
+    if (raw is int && raw >= 0 && raw < StationaryTrackingMode.values.length) {
+      return StationaryTrackingMode.values[raw];
     }
     return StationaryTrackingMode.periodic;
   }
@@ -2333,6 +2363,10 @@ class MotionConfig {
         other._stationaryPeriodicAccuracy ?? _stationaryPeriodicAccuracy,
     speedWakeConfirmCount:
         other._speedWakeConfirmCount ?? _speedWakeConfirmCount,
+    enableGpsTremorOverride:
+        other._enableGpsTremorOverride ?? _enableGpsTremorOverride,
+    stationaryExitDistanceMeters:
+        other._stationaryExitDistanceMeters ?? _stationaryExitDistanceMeters,
   );
 
   /// Returns this config with every field pinned to its effective value.
@@ -2374,6 +2408,8 @@ class MotionConfig {
     stationaryPeriodicInterval: stationaryPeriodicInterval,
     stationaryPeriodicAccuracy: stationaryPeriodicAccuracy,
     speedWakeConfirmCount: speedWakeConfirmCount,
+    enableGpsTremorOverride: enableGpsTremorOverride,
+    stationaryExitDistanceMeters: stationaryExitDistanceMeters,
   );
 
   /// Serializes to a map.
@@ -2421,6 +2457,10 @@ class MotionConfig {
         'stationaryPeriodicAccuracy': _stationaryPeriodicAccuracy.index,
       if (_speedWakeConfirmCount != null)
         'speedWakeConfirmCount': _speedWakeConfirmCount,
+      if (_enableGpsTremorOverride != null)
+        'enableGpsTremorOverride': _enableGpsTremorOverride,
+      if (_stationaryExitDistanceMeters != null)
+        'stationaryExitDistanceMeters': _stationaryExitDistanceMeters,
     };
   }
 
@@ -2457,6 +2497,8 @@ class MotionConfig {
         ? null
         : TlDesiredAccuracy.values[_stationaryPeriodicAccuracy.index],
     speedWakeConfirmCount: _speedWakeConfirmCount,
+    enableGpsTremorOverride: _enableGpsTremorOverride,
+    stationaryExitDistanceMeters: _stationaryExitDistanceMeters,
   );
 
   @override
@@ -2490,7 +2532,9 @@ class MotionConfig {
           _stationaryTrackingMode == other._stationaryTrackingMode &&
           _stationaryPeriodicInterval == other._stationaryPeriodicInterval &&
           _stationaryPeriodicAccuracy == other._stationaryPeriodicAccuracy &&
-          _speedWakeConfirmCount == other._speedWakeConfirmCount;
+          _speedWakeConfirmCount == other._speedWakeConfirmCount &&
+          _enableGpsTremorOverride == other._enableGpsTremorOverride &&
+          _stationaryExitDistanceMeters == other._stationaryExitDistanceMeters;
 
   @override
   String toString() =>
@@ -2526,6 +2570,8 @@ class MotionConfig {
     _stationaryPeriodicInterval,
     _stationaryPeriodicAccuracy,
     _speedWakeConfirmCount,
+    _enableGpsTremorOverride,
+    _stationaryExitDistanceMeters,
   ]);
 }
 

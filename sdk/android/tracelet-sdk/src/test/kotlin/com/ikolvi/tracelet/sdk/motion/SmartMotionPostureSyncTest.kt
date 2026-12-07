@@ -11,6 +11,8 @@ import com.ikolvi.tracelet.sdk.ConfigManager
 import com.ikolvi.tracelet.sdk.StateManager
 import com.ikolvi.tracelet.sdk.TraceletEventSender
 import com.ikolvi.tracelet.sdk.location.LocationEngine
+import com.ikolvi.tracelet.sdk.model.MotionDetectionMode
+import com.ikolvi.tracelet.sdk.model.StationaryTrackingMode
 import com.ikolvi.tracelet.sdk.model.TrackingMode
 import com.ikolvi.tracelet.sdk.service.LocationService
 import com.ikolvi.tracelet.sdk.util.TraceletLogger
@@ -24,7 +26,9 @@ import com.ikolvi.tracelet.sdk.wrapper.TraceletLocationRequest
 import com.ikolvi.tracelet.sdk.wrapper.TraceletServices
 import com.ikolvi.tracelet.sdk.wrapper.TraceletServicesProvider
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -372,8 +376,198 @@ class SmartMotionPostureSyncTest {
         )
     }
 
+    @Test
+    fun `reconcile recognizes a parked continuous stream and lets motion wake it`() {
+        config.setConfig(mapOf("motion" to mapOf(
+            "motionDetectionMode" to MotionDetectionMode.SMART.value,
+            "stationaryTrackingMode" to StationaryTrackingMode.CONTINUOUS.value,
+            "stationaryPeriodicAccuracy" to 1,
+        )))
+        state.isMoving = true
+        engine.start()
+        val callback = client.callback
+        coordinator.syncCurrentMode()
+
+        coordinator.onSpeedStateChange(false)
+        coordinator.reconcilePosture()
+        assertTrue(engine.isStationaryContinuous)
+        assertEquals(TrackingMode.CONTINUOUS, state.trackingMode)
+        assertFalse(LocationService.isStationaryTimerActive())
+
+        val action = coordinator.onAccelStateChange(true)
+
+        assertEquals(uniffi.tracelet_core.CoordinatorAction.SWITCH_TO_CONTINUOUS, action)
+        assertFalse(engine.isStationaryContinuous)
+        assertTrue(engine.isTracking)
+        assertTrue(client.callback != null)
+        assertNotSame(callback, client.callback)
+    }
+
+    @Test
+    fun `a fresh displacement fix wakes a continuous stationary recording after signal loss`() {
+        config.setConfig(mapOf("motion" to mapOf(
+            "motionDetectionMode" to MotionDetectionMode.SMART.value,
+            "stationaryTrackingMode" to StationaryTrackingMode.CONTINUOUS.value,
+            "stationaryExitDistanceMeters" to 500.0,
+        )))
+        state.isMoving = true
+        engine.stationaryExitWake = { coordinator.onSpeedStateChange(true) }
+        engine.start()
+        idle()
+        coordinator.syncCurrentMode()
+        requireNotNull(client.callback).onLocationResult(listOf(evidenceFix(3f)))
+        idle()
+
+        coordinator.onSpeedStateChange(false)
+        assertTrue(engine.isStationaryContinuous)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(10))
+        val low = requireNotNull(client.callback)
+        low.onLocationResult(listOf(evidenceFix(null, metres = 600.0)))
+        idle()
+
+        assertFalse(engine.isStationaryContinuous)
+        assertTrue(state.isMoving)
+        assertNotSame(low, client.callback)
+    }
+
+    @Test
+    fun `speed decision uses the current input even before the accepted cache updates`() {
+        state.isMoving = true
+        coordinator.syncCurrentMode()
+        coordinator.onAccelStateChange(true)
+        engine.start()
+        idle()
+        deliverFix(0.09f)
+
+        engine.speedMotionSpeedSink = {
+            assertTrue(engine.lastEffectiveSpeed <= 0.15)
+            assertEquals(0.5, engine.lastPaceSample!!.speed, 0.001)
+            coordinator.onSpeedStateChange(false)
+        }
+        deliverFix(0.5f)
+
+        assertTrue(coordinator.isAccelMoving)
+        assertTrue(state.isMoving)
+        assertTrue(engine.isTracking)
+    }
+
+    @Test
+    fun `a measured zero can override moving acceleration when the position is filtered`() {
+        config.setConfig(mapOf("maxImpliedSpeed" to 20))
+        state.isMoving = true
+        coordinator.syncCurrentMode()
+        coordinator.onAccelStateChange(true)
+        engine.start()
+        idle()
+
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(2))
+        val callback = requireNotNull(client.callback)
+        callback.onLocationResult(listOf(evidenceFix(3f, ageMs = 1000)))
+        idle()
+        callback.onLocationResult(listOf(evidenceFix(0f, metres = 300.0)))
+        idle()
+
+        assertEquals(0.0, requireNotNull(engine.lastPaceSample).speed, 0.001)
+        assertEquals(3.0, engine.lastEffectiveSpeed, 0.001)
+        coordinator.onSpeedStateChange(false)
+        assertFalse(coordinator.isAccelMoving)
+        assertFalse(state.isMoving)
+    }
+
+    private fun evidenceFix(speed: Float?, metres: Double = 0.0, ageMs: Long = 0, accuracyM: Float = 5f, providerName: String = "gps", uncertainty: Float? = null) =
+        Location(providerName).apply {
+            latitude = 36.7 + metres / 111_320
+            longitude = 117.1
+            accuracy = accuracyM
+            if (speed != null) this.speed = speed
+            if (uncertainty != null) speedAccuracyMetersPerSecond = uncertainty
+            time = System.currentTimeMillis() - ageMs
+            elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos() - ageMs * 1_000_000
+        }
+
+    @Test
+    fun `motion evidence keeps zero and rejects millisecond or inaccurate drift`() {
+        config.setConfig(mapOf("trackingAccuracyThreshold" to 50))
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = 5000))
+        engine.feedSpeedMotion(evidenceFix(0f, metres = 54.0, ageMs = 4000))
+        assertEquals(listOf(0.0, 0.0), speeds)
+        engine.feedSpeedMotion(evidenceFix(null, metres = 100.0, ageMs = 3998))
+        assertTrue(speeds.last() < 0)
+        engine.feedSpeedMotion(evidenceFix(null, metres = 120.0, ageMs = 2000, accuracyM = 95f))
+        assertTrue(speeds.last() < 0)
+        engine.feedSpeedMotion(evidenceFix(null, metres = 139.2, ageMs = 1000, accuracyM = 90f))
+        assertTrue(speeds.last() < 0)
+    }
+
+    @Test
+    fun `platform speed is trusted despite an uncertainty band crossing pace thresholds`() {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = 2000, uncertainty = 10f))
+        engine.feedSpeedMotion(evidenceFix(0.7f, ageMs = 1000, uncertainty = 10f))
+        engine.feedSpeedMotion(evidenceFix(3f, uncertainty = 10f))
+        assertEquals(0.0, speeds[0], 0.001)
+        assertEquals(0.7, speeds[1], 0.001)
+        assertEquals(3.0, speeds[2], 0.001)
+    }
+
+    @Test
+    fun `repeated or out of order fixes cannot become extra confirmations`() {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        val fix = evidenceFix(3f)
+        engine.feedSpeedMotion(fix)
+        engine.feedSpeedMotion(fix)
+        engine.feedSpeedMotion(evidenceFix(3f, ageMs = 1000))
+        assertEquals(listOf(3.0), speeds)
+    }
+
+    @Test
+    fun `position delta uses full displacement across provider switches`() {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(null, ageMs = 5000))
+        engine.feedSpeedMotion(evidenceFix(null, metres = 100.0, ageMs = 1000))
+        assertEquals(25.0, speeds.last(), 0.1)
+        engine.feedSpeedMotion(evidenceFix(null, metres = 150.0, providerName = "network"))
+        assertEquals(50.0, speeds.last(), 0.3)
+    }
+
+    @Test
+    fun `missing platform speed stays unknown without displacement or above the implied speed limit`() {
+        config.setConfig(mapOf("maxImpliedSpeed" to 20))
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(null, ageMs = 4000))
+        engine.feedSpeedMotion(evidenceFix(null, ageMs = 3000))
+        engine.feedSpeedMotion(evidenceFix(null, metres = 100.0, ageMs = 2000))
+        assertEquals(listOf(-1.0, -1.0, -1.0), speeds)
+
+        config.setConfig(mapOf("maxImpliedSpeed" to 0))
+        engine.feedSpeedMotion(evidenceFix(null, metres = 200.0, ageMs = 1000))
+        assertEquals(100.0, speeds.last(), 0.5)
+    }
+
+    @Test
+    fun `stale and future speed fixes do not reach the pace sink`() {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = LocationEngine.MAX_PACE_FIX_AGE_MS + 1))
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = -1000))
+        engine.feedSpeedMotion(evidenceFix(3f))
+        assertEquals(listOf(3.0), speeds)
+    }
+
     /**
-     * Feeds one accepted fix so `resolvedSpeed` is a resolved ~0 rather than
+     * Feeds one current fix so `resolvedSpeed` is a resolved ~0 rather than
      * `null`, which the coordinator reads as *unknown* and refuses to override
      * the accelerometer on (#333).
      */
@@ -451,7 +645,9 @@ private class PostureLocationClient : TraceletLocationClient {
         looper: Looper,
     ) { this.callback = callback }
 
-    override fun removeLocationUpdates(callback: TraceletLocationCallback) { this.callback = null }
+    override fun removeLocationUpdates(callback: TraceletLocationCallback) {
+        if (this.callback === callback) this.callback = null
+    }
 
     override fun getCurrentLocation(
         priority: Int,

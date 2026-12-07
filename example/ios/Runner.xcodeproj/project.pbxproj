@@ -36,6 +36,7 @@
 		E3F4A5B6C7D80001EEFF0003 /* LocationEngineGpsFixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3F4A5B6C7D80002EEFF0003 /* LocationEngineGpsFixTests.swift */; };
 		F1A2B3C4D5E60001FFAABB01 /* GeofencePreservationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C4D5E60002FFAABB01 /* GeofencePreservationTests.swift */; };
 		F4A5B6C7D8E90001FF110001 /* PluginSecondaryEngineGuardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4A5B6C7D8E90002FF110001 /* PluginSecondaryEngineGuardTests.swift */; };
+		F4A5B6C7D8E90001FF110003 /* PluginBackgroundRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4A5B6C7D8E90002FF110003 /* PluginBackgroundRestoreTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -122,6 +123,7 @@
 		ED21ACC1D275C4584169258E /* Pods-RunnerTests.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.profile.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.profile.xcconfig"; sourceTree = "<group>"; };
 		F1A2B3C4D5E60002FFAABB01 /* GeofencePreservationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeofencePreservationTests.swift; sourceTree = "<group>"; };
 		F4A5B6C7D8E90002FF110001 /* PluginSecondaryEngineGuardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginSecondaryEngineGuardTests.swift; sourceTree = "<group>"; };
+		F4A5B6C7D8E90002FF110003 /* PluginBackgroundRestoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginBackgroundRestoreTests.swift; sourceTree = "<group>"; };
 		F911616C4DD7E332A82A8687 /* Pods-Runner.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.debug.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -196,6 +198,7 @@
 				D2E3F4A5B6C70002DDEEFF02 /* DeadReckoningEngineTests.swift */,
 				E3F4A5B6C7D80002EEFF0003 /* LocationEngineGpsFixTests.swift */,
 				F4A5B6C7D8E90002FF110001 /* PluginSecondaryEngineGuardTests.swift */,
+				F4A5B6C7D8E90002FF110003 /* PluginBackgroundRestoreTests.swift */,
 				2061A0A0B0C0D0E0F0010002 /* TraceletHostApiImplTests.swift */,
 				2061A0A0B0C0D0E0F0020002 /* LocationMappingRegressionTests.swift */,
 				2061A0A0B0C0D0E0F0030002 /* GeofenceEventDispatchTests.swift */,
@@ -517,6 +520,7 @@
 				D2E3F4A5B6C70001DDEEFF02 /* DeadReckoningEngineTests.swift in Sources */,
 				E3F4A5B6C7D80001EEFF0003 /* LocationEngineGpsFixTests.swift in Sources */,
 				F4A5B6C7D8E90001FF110001 /* PluginSecondaryEngineGuardTests.swift in Sources */,
+				F4A5B6C7D8E90001FF110003 /* PluginBackgroundRestoreTests.swift in Sources */,
 				2061A0A0B0C0D0E0F0010001 /* TraceletHostApiImplTests.swift in Sources */,
 				2061A0A0B0C0D0E0F0020001 /* LocationMappingRegressionTests.swift in Sources */,
 				2061A0A0B0C0D0E0F0030001 /* GeofenceEventDispatchTests.swift in Sources */,

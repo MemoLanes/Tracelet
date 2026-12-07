@@ -17,6 +17,10 @@ import com.ikolvi.tracelet.sdk.ConfigManager
 import com.ikolvi.tracelet.sdk.TraceletEventSender
 import com.ikolvi.tracelet.sdk.StateManager
 import com.ikolvi.tracelet.sdk.audit.AuditTrailManager
+import com.ikolvi.tracelet.sdk.model.DesiredAccuracy
+import com.ikolvi.tracelet.sdk.model.MotionDetectionMode
+import com.ikolvi.tracelet.sdk.model.StationaryTrackingMode
+import com.ikolvi.tracelet.sdk.model.TrackingMode
 import com.ikolvi.tracelet.sdk.privacy.PrivacyZoneManager
 
 import com.ikolvi.tracelet.sdk.util.BatteryUtils
@@ -151,6 +155,49 @@ class LocationEngine(
      *  late callbacks from a prior request can’t leak past a stop. */
     private var immediateFixCts: TraceletCancellationTokenSource? = null
     private var lastLocation: Location? = null
+    internal data class PaceSample(val location: Location, val speed: Double) {
+        val ageMs: Long
+            get() = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
+    }
+
+    // The pace sink also sees distance-filtered fixes; the accepted-location cache can lag behind it.
+    internal var lastPaceSample: PaceSample? = null
+        private set
+    private var previousMotionLocation: Location? = null
+
+    // All acquisition paths share the same evidence gate, independent of stored speed.
+    internal fun feedSpeedMotion(location: Location, isStartupFix: Boolean = false) {
+        val ageMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
+        if (ageMs !in 0..MAX_PACE_FIX_AGE_MS) return
+        val previous = previousMotionLocation
+        // The same cached fix may arrive through more than one request.
+        if (previous != null && location.elapsedRealtimeNanos <= previous.elapsedRealtimeNanos) return
+        previousMotionLocation = Location(location)
+        val raw = location.speed.toDouble()
+        var motionSpeed = -1.0
+        // A reported zero is a measurement, not a missing-speed sentinel.
+        if (location.hasSpeed() && raw.isFinite() && raw >= 0) {
+            motionSpeed = raw
+        } else if (!isStartupFix && previous != null) {
+            val dt = (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1e9
+            val accuracy = location.accuracy.toDouble()
+            val previousAccuracy = previous.accuracy.toDouble()
+            val gate = config.getTrackingAccuracyThreshold()
+            if (dt >= 0.5 && location.hasAccuracy() && previous.hasAccuracy() &&
+                accuracy.isFinite() && previousAccuracy.isFinite() && accuracy > 0 && previousAccuracy > 0 &&
+                (gate <= 0 || (accuracy <= gate && previousAccuracy <= gate))
+            ) {
+                val distance = previous.distanceTo(location).toDouble()
+                val implied = config.getMaxImpliedSpeed()
+                if (distance.isFinite() && distance > 0 && (implied <= 0 || distance / dt <= implied)) {
+                    motionSpeed = distance / dt
+                }
+            }
+        }
+        lastPaceSample = PaceSample(Location(location), motionSpeed)
+        speedMotionSpeedSink?.invoke(motionSpeed)
+    }
+
     /** Last GPS-quality location (accuracy ≤ 100m).
      *  Used by heartbeat to avoid returning low-accuracy significant-change fixes. */
     private var lastGpsLocation: Location? = null
@@ -553,6 +600,45 @@ class LocationEngine(
     private var runtimeDesiredAccuracy: Int? = null
     private var runtimeDistanceFilter: Double? = null
 
+    internal val keepsStationaryStream: Boolean
+        get() = config.getStationaryTrackingMode() == StationaryTrackingMode.CONTINUOUS &&
+            state.sessionTrackingMode == TrackingMode.CONTINUOUS &&
+            config.getMotionDetectionMode() != MotionDetectionMode.ACCELEROMETER
+
+    @Volatile
+    internal var isStationaryContinuous = false
+        private set
+
+    internal var stationaryExitWake: (() -> Unit)? = null
+    private val stationaryExit = StationaryExitMonitor()
+    private val stationaryExitDistance: Double?
+        get() = config.getStationaryExitDistanceMeters().takeIf {
+            keepsStationaryStream && config.getMotionDetectionMode() == MotionDetectionMode.SMART &&
+                it.isFinite() && it > 0
+        }
+
+    private var stationaryPaceTarget: Boolean? = null
+    @Volatile
+    private var pendingPaceCallback: TraceletLocationCallback? = null
+    private var paceRetryScheduled = false
+    private val paceRetry = Runnable {
+        synchronized(this) {
+            paceRetryScheduled = false
+            stationaryPaceTarget?.let(::applyContinuousPace)
+        }
+    }
+    private val stationaryExitWakeTask = Runnable {
+        synchronized(this) {
+            val wake = stationaryExitWake ?: return@synchronized
+            if (!state.enabled || state.isMoving || !isStationaryContinuous ||
+                stationaryPaceTarget != true || stationaryExitDistance == null
+            ) return@synchronized
+            stationaryExit.reset()
+            TraceletLog.lifecycle("stationary exit: waking from displacement")
+            wake()
+        }
+    }
+
     /**
      * The battery-budget ladder's overlay, if one is in force (#393, #396).
      *
@@ -568,7 +654,7 @@ class LocationEngine(
     private var budgetTrackingAccuracyFloor: Int = 0
 
     /** Whether continuous tracking is active. */
-    val isTracking: Boolean get() = trackingCallback != null
+    val isTracking: Boolean get() = trackingCallback != null || pendingPaceCallback != null
 
     // =========================================================================
     // Stall watchdog (#397)
@@ -800,18 +886,37 @@ class LocationEngine(
      */
     @Synchronized
     fun start() {
+        if (keepsStationaryStream) {
+            applyContinuousPace(stationary = !state.isMoving)
+            return
+        }
         if (!hasPermission()) {
             TraceletLog.warning("start() — no location permission granted, dispatching providerChange(status=0)")
             events.sendProviderChange(buildProviderState())
             return
         }
         stop() // Ensure clean state
+        prepareContinuousStream()
+        val request = buildLocationRequestWithGpsFallback()
+        val callback = newTrackingCallback()
+        trackingCallback = callback
+        try {
+            fusedClient.requestLocationUpdates(request, callback, Looper.getMainLooper())
+            LiveStreams.count.incrementAndGet()
+            startGpsLossTimer()
+        } catch (e: SecurityException) {
+            trackingCallback = null
+            TraceletLog.warning("Could not start continuous location updates", e)
+        }
+    }
 
+    private fun prepareContinuousStream() {
         // The stall clock starts now, not at the first accepted fix: a session
         // that never accepts one at all is exactly the case worth announcing
         // (#397).
         resetStallWatchdog(seed = true)
         reportedFixWhileDisabled = false
+        reportedSupersededCallback = false
 
         // Always-on: this is the transition the OS location indicator follows,
         // so "the icon disappeared" is answerable from a released app's report.
@@ -823,11 +928,10 @@ class LocationEngine(
                 "engine=${System.identityHashCode(this)} " +
                 "liveStreams=${LiveStreams.count.get() + 1}",
         )
+    }
 
-        val request = buildLocationRequestWithGpsFallback()
-
-        reportedSupersededCallback = false
-        trackingCallback = object : TraceletLocationCallback {
+    private fun newTrackingCallback(): TraceletLocationCallback =
+        object : TraceletLocationCallback {
             /**
              * A continuous callback the engine no longer holds must not feed
              * the pipeline (#432). Once `trackingCallback` has moved on — or
@@ -839,6 +943,7 @@ class LocationEngine(
              */
             private fun isSuperseded(): Boolean {
                 if (this === trackingCallback) return false
+                if (this === pendingPaceCallback) return true
                 fusedClient.removeLocationUpdates(this)
                 if (!reportedSupersededCallback) {
                     reportedSupersededCallback = true
@@ -884,12 +989,109 @@ class LocationEngine(
             }
         }
 
+    /** Stages a replacement before retiring the active subscription. */
+    @Synchronized
+    internal fun applyContinuousPace(stationary: Boolean) {
+        if (!state.enabled || !keepsStationaryStream || isPeriodicTracking) return
+        if (stationaryPaceTarget != stationary) {
+            stationaryPaceTarget = stationary
+            cancelPaceRetry()
+        }
+        if (pendingPaceCallback != null || paceRetryScheduled) return
+        if (trackingCallback != null && isStationaryContinuous == stationary) return
+        requestContinuousPace(stationary)
+    }
+
+    private fun requestContinuousPace(stationary: Boolean) {
+        if (!hasPermission()) {
+            TraceletLog.warning("Cannot apply continuous location pace — no location permission")
+            events.sendProviderChange(buildProviderState())
+            schedulePaceRetry()
+            return
+        }
+        val requestedTarget = stationaryPaceTarget
+        val configuredRequest = buildLocationRequest(stationary)
+        val request = requestWithGpsFallback(configuredRequest)
+        val candidate = newTrackingCallback()
+        pendingPaceCallback = candidate
+        fusedClient.requestLocationUpdatesWithResult(request, candidate, Looper.getMainLooper()) { result ->
+            val error = result.exceptionOrNull()
+            if (error != null) {
+                TraceletLog.warning("Could not apply continuous location pace (stationary=$stationary)", error)
+            }
+            synchronized(this) {
+                if (pendingPaceCallback !== candidate) return@synchronized
+                val target = stationaryPaceTarget
+                if (!state.enabled || !keepsStationaryStream || target == null) {
+                    pendingPaceCallback = null
+                    removePaceCallback(candidate)
+                    return@synchronized
+                }
+
+                val obsolete = (target != requestedTarget && target != stationary) ||
+                    requestWithGpsFallback(buildLocationRequest(stationary)) != request
+                if (error != null || obsolete) {
+                    pendingPaceCallback = null
+                    removePaceCallback(candidate)
+                    when {
+                        obsolete -> applyContinuousPace(target)
+                        trackingCallback == null && stationary -> requestContinuousPace(stationary = false)
+                        else -> schedulePaceRetry()
+                    }
+                    return@synchronized
+                }
+
+                val previous = trackingCallback
+                isStationaryContinuous = stationary
+                gpsFallbackActive = configuredRequest.priority != request.priority
+                trackingCallback = candidate
+                pendingPaceCallback = null
+                if (previous == null) {
+                    prepareContinuousStream()
+                    LiveStreams.count.incrementAndGet()
+                    startGpsLossTimer()
+                } else {
+                    removePaceCallback(previous)
+                }
+                if (stationary != target) schedulePaceRetry()
+            }
+        }
+    }
+
+    private fun schedulePaceRetry() {
+        paceRetryScheduled = true
+        drHandler.postDelayed(paceRetry, 30_000L)
+    }
+
+    private fun cancelPaceRetry() {
+        drHandler.removeCallbacks(paceRetry)
+        paceRetryScheduled = false
+    }
+
+    @Synchronized
+    private fun observeStationaryExit(location: Location) {
+        if (trackingCallback == null || !state.enabled) return
+        val distance = stationaryExitDistance
+        if (distance == null) {
+            stationaryExit.reset()
+        } else if (isStationaryContinuous && stationaryPaceTarget == true && !state.isMoving &&
+            stationaryExit.observeStationary(location, distance)
+        ) {
+            // Let the normal motion path process this fix before requesting a wake.
+            drHandler.removeCallbacks(stationaryExitWakeTask)
+            if (!drHandler.post(stationaryExitWakeTask)) {
+                TraceletLog.warning("stationary exit: could not schedule wake from displacement")
+            }
+        } else if (!isStationaryContinuous && stationaryPaceTarget != true && state.isMoving) {
+            stationaryExit.observeMoving(location)
+        }
+    }
+
+    private fun removePaceCallback(callback: TraceletLocationCallback) {
         try {
-            fusedClient.requestLocationUpdates(request, trackingCallback!!, Looper.getMainLooper())
-            LiveStreams.count.incrementAndGet()
-            startGpsLossTimer()
-        } catch (e: SecurityException) {
-            trackingCallback = null
+            fusedClient.removeLocationUpdates(callback)
+        } catch (error: Exception) {
+            TraceletLog.warning("Could not remove continuous pace subscription", error)
         }
     }
 
@@ -913,11 +1115,9 @@ class LocationEngine(
      * How many [LocationEngine] instances in this process currently hold a
      * registered continuous callback.
      *
-     * Every registration inside one engine re-uses the single
-     * `trackingCallback` — `updateLocationProviderOptions`,
-     * `reapplyProviderOptionsIfTracking`, `activateGpsFallback` and
-     * `restoreOriginalPriority` all replace the request in place, and `stop()`
-     * removes it — so one engine cannot leak a second stream. A parked session
+     * One callback per engine feeds fixes into the pipeline. A pending pace
+     * replacement starts forwarding only after registration succeeds, when the
+     * previous callback is retired. A parked session
      * that keeps recording fixes therefore means a *second engine*, and an
      * engine cannot see its sibling. Counting them here makes
      * `liveStreams>1` visible on the always-on channel, which is the one
@@ -930,9 +1130,19 @@ class LocationEngine(
 
     @Synchronized
     fun stop() {
+        // A new session must not derive speed across the stopped interval.
+        previousMotionLocation = null
+        stationaryExit.reset()
+        cancelPaceRetry()
+        drHandler.removeCallbacks(stationaryExitWakeTask)
+        stationaryPaceTarget = null
+        val pending = pendingPaceCallback
+        pendingPaceCallback = null
+        if (pending != null) removePaceCallback(pending)
         gpsFallbackActive = false
         runtimeDesiredAccuracy = null
         runtimeDistanceFilter = null
+        isStationaryContinuous = false
         // The budget overlay deliberately survives: a session that stops and
         // starts again has not changed how fast the device is draining (#396).
         resetStallWatchdog(seed = false)
@@ -1043,10 +1253,8 @@ class LocationEngine(
                         // the motion machine a fabricated "stopped" every time a
                         // periodic fix arrived without one, which is the same
                         // fabricated zero that drops a moving session to SLOWING.
+                        // Motion already consumed the raw one-shot; this map is only for dispatch/logging.
                         val speed = resolved["speed"] as? Double
-                        if (speed != null && speed > 0) {
-                            speedMotionSpeedSink?.invoke(speed)
-                        }
                         
                         events.sendLocation(enriched)
                         TraceletLog.debug("periodic fix dispatched — lat=$lat, lng=$lng, acc=$accuracy, speed=${speed ?: "unknown"}")
@@ -1300,6 +1508,7 @@ class LocationEngine(
             fusedClient.requestLocationUpdates(request, watchCallback, Looper.getMainLooper())
             watchers[watchId] = watchCallback
         } catch (e: SecurityException) {
+            TraceletLog.error("watchPosition: location updates registration failed (watchId=$watchId)", e)
             return -1
         }
 
@@ -1490,6 +1699,8 @@ class LocationEngine(
     /** Destroys resources. */
     fun destroy() {
         stop()
+        lastPaceSample = null
+        previousMotionLocation = null
         stopAllWatchers()
         locationProcessor?.destroy()
         locationProcessor = null
@@ -1588,6 +1799,8 @@ class LocationEngine(
             return // Drop the mock location entirely.
         }
 
+        observeStationaryExit(location)
+
         // --- Geofence crossing evaluation on the RAW stream ---
         // Runs before the persistence distance filter below so a stationary
         // device (whose fixes that filter drops) is never starved of crossing
@@ -1606,7 +1819,8 @@ class LocationEngine(
         } else {
             0.0
         }
-        val rawComputedSpeed = if (distance > 0 && timeDelta > 0) distance / timeDelta else 0.0
+        // Apply the same 500ms derivation floor to recorded speed and motion evidence.
+        val rawComputedSpeed = if (distance > 0 && timeDelta >= 0.5) distance / timeDelta else 0.0
 
         // A derived speed is only as good as its time base, and `timeDelta > 0` is
         // satisfied by one millisecond. Two fixes delivered back to back — routine
@@ -1618,10 +1832,9 @@ class LocationEngine(
         //
         // `maxImpliedSpeed` already encodes what counts as credible movement; above
         // it this is an artefact, not a measurement. Report *no* speed rather than a
-        // fabricated one. That is not #332 in reverse: this branch is only reached
-        // when the platform supplied no speed at all, so 0 is the pre-existing
-        // meaning of "unknown" rather than a value invented in place of a real
-        // reading. A genuinely moving device has a Doppler speed and never gets here.
+        // fabricated one. The stored-speed fallback keeps its existing zero
+        // sentinel; motion uses its own evidence instead of treating that sentinel
+        // as a stationary measurement (#332).
         val maxImplied = config.getMaxImpliedSpeed().toDouble()
         val computedSpeed = if (maxImplied > 0 && rawComputedSpeed > maxImplied) {
             TraceletLog.debug(
@@ -1642,7 +1855,7 @@ class LocationEngine(
         // inside `maxImpliedSpeed` (80 m/s), so nothing discards it. A Doppler
         // reading is a real measurement and is kept; the derivation is dropped,
         // for this one fix only, which is what "no speed" already means here.
-        val effectiveSpeed = if (location.hasSpeed() && location.speed > 0) {
+        val effectiveSpeed = if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0) {
             location.speed.toDouble()
         } else if (isStartupFix) {
             0.0
@@ -1711,18 +1924,17 @@ class LocationEngine(
         // `result.effectiveSpeed` is the speed the processor resolved for this
         // fix whether or not it accepted it — it used to be hardcoded to 0 on
         // every rejection, which fed the machine a fabricated "stopped" for
-        // most of every drive (#332).
+        // most of every drive (#332). Recorded speed and motion evidence now
+        // have different quality requirements; [feedSpeedMotion] resolves the
+        // latter from the raw fix rather than the processor's stored speed.
         //
         // The anchor keeps the measured-speed-only rule applied above: the
         // *processor* derives its own speed from its own last accepted fix
         // (`state.last_latitude`), which stop() does not clear either, so
         // `result.effectiveSpeed` re-introduces exactly the cross-session
-        // derivation that `effectiveSpeed` just declined. Left alone it would
-        // overturn the pace `start()` committed a few lines before asking for
-        // the anchor — 8 m/s is well above `speedMovingThreshold` (1.5 m/s) —
-        // which is the silent override of a committed pace that #344 and
-        // StartCommittedPaceTest exist to prevent (#385).
-        val motionSpeed = if (isStartupFix) effectiveSpeed else result.effectiveSpeed
+        // derivation that `effectiveSpeed` just declined. The recorded location
+        // must not retain that cross-session speed either (#385).
+        val recordedSpeed = if (isStartupFix) effectiveSpeed else result.effectiveSpeed
 
         // Only a *current* fix may tell the pace machine how fast we are going.
         //
@@ -1751,11 +1963,11 @@ class LocationEngine(
                 // report is actually describing.
                 TraceletLog.lifecycle(
                     "pace: a current fix again after $staleFixesSincePace stale one(s) — " +
-                        "speed=${"%.2f".format(motionSpeed)} m/s",
+                        "speed=${"%.2f".format(recordedSpeed)} m/s",
                 )
                 staleFixesSincePace = 0
             }
-            speedMotionSpeedSink?.invoke(motionSpeed)
+            feedSpeedMotion(location, isStartupFix)
         } else {
             staleFixesSincePace++
             // Once per run of stale fixes, not once per fix: the run is the
@@ -1763,7 +1975,7 @@ class LocationEngine(
             if (staleFixesSincePace == 1) {
                 TraceletLog.lifecycle(
                     "pace: ignoring a ${fixAgeMs}ms-old fix's speed " +
-                        "(${"%.2f".format(motionSpeed)} m/s) — a reading older than " +
+                        "(${"%.2f".format(recordedSpeed)} m/s) — a reading older than " +
                         "${MAX_PACE_FIX_AGE_MS}ms says nothing about the current pace, and " +
                         "letting it through stood a just-woken session back down",
                 )
@@ -1790,7 +2002,7 @@ class LocationEngine(
                 val tuning = locationProcessor?.currentTuning()
                 TraceletLog.debug(
                     "Location filtered by Rust processor: ${result.reason} " +
-                        "(speed=${"%.2f".format(result.effectiveSpeed)} m/s fed to speed motion, " +
+                        "(speed=${"%.2f".format(result.effectiveSpeed)} m/s processor speed, " +
                         "acc=${"%.1f".format(result.accuracy)}m, " +
                         "moved=${"%.1f".format(result.distance)}m vs " +
                         "gate=${"%.1f".format(result.effectiveDistanceFilter)}m, " +
@@ -1839,17 +2051,16 @@ class LocationEngine(
         if (location.accuracy > 0 && location.accuracy <= 100) {
             lastGpsLocation = location
         }
-        // `motionSpeed`, not `result.effectiveSpeed`: this field is read as the
-        // session's current speed, and start() seeds the speed machine with it
-        // — so an anchor's derived value would reach the machine one session
-        // later through that door even though the sink above declined it (#385).
-        lastEffectiveSpeed = motionSpeed
+        // `recordedSpeed`, not `result.effectiveSpeed`: this field is read as the
+        // session's current speed, so an anchor's derived value must not leak
+        // through the recorded-location cache either (#385).
+        lastEffectiveSpeed = recordedSpeed
         state.lastLocationTime = location.time
 
         val actualEvent = if (isForcedAccept) "motionchange" else event
         // Identical to result.effectiveSpeed for every fix but the anchor,
         // which reports what was measured rather than what was derived (#385).
-        val enriched = enrichLocation(location, actualEvent, motionSpeed, smoothedLat, smoothedLng)
+        val enriched = enrichLocation(location, actualEvent, recordedSpeed, smoothedLat, smoothedLng)
 
         fun dispatch(finalEnriched: Map<String, Any?>) {
             // Privacy zone check (Enterprise) — BEFORE audit + persist + send.
@@ -2174,6 +2385,8 @@ class LocationEngine(
             callback(null)
             return
         }
+        // A one-shot may wake a live session; a standalone query must not change its pace.
+        if (state.enabled) feedSpeedMotion(best)
         val enriched = enrichLocation(best, "getCurrentPosition").toMutableMap()
         mergeExtras(enriched, extras)
         resolveAddressAndDispatch(best, enriched) { finalEnriched ->
@@ -2190,11 +2403,22 @@ class LocationEngine(
      * active (see [updateLocationProviderOptions]), otherwise the persisted
      * config values.
      */
-    private fun effectiveDesiredAccuracy(): Int =
-        runtimeDesiredAccuracy ?: budgetDesiredAccuracy ?: config.getDesiredAccuracy()
+    private fun effectiveDesiredAccuracy(stationary: Boolean = isStationaryContinuous): Int {
+        runtimeDesiredAccuracy?.let { return it }
+        val accuracy = budgetDesiredAccuracy ?: config.getDesiredAccuracy()
+        if (!stationary) return accuracy
+        val stationaryAccuracy = DesiredAccuracy.fromValue(config.getStationaryPeriodicAccuracy())
+        return maxOf(stationaryAccuracy.value, DesiredAccuracy.fromValue(accuracy).value)
+    }
 
     private fun effectiveDistanceFilter(): Double =
         runtimeDistanceFilter ?: budgetDistanceFilter ?: config.getDistanceFilter()
+
+    private fun stationaryContinuousInterval(stationary: Boolean): Long? {
+        if (!stationary) return null
+        return (fusedClient as? StationaryLocationIntervalProvider)
+            ?.stationaryContinuousIntervalMillis?.takeIf { it > 0 }
+    }
 
     /**
      * The update interval, stretched while the battery-budget ladder is in
@@ -2203,12 +2427,18 @@ class LocationEngine(
      * Cadence is the knob that actually costs power on Android, which is why the
      * ladder reaches for it before it touches accuracy.
      */
-    private fun effectiveUpdateInterval(): Long =
-        (config.getLocationUpdateInterval() * budgetCadenceMultiplier).toLong()
+    private fun effectiveUpdateInterval(
+        stationaryInterval: Long? = stationaryContinuousInterval(isStationaryContinuous)
+    ): Long {
+        val interval = stationaryInterval ?: config.getLocationUpdateInterval()
+        return (interval * budgetCadenceMultiplier).toLong()
+    }
 
-    private fun buildLocationRequest(): TraceletLocationRequest {
-        val priority = accuracyToPriority(effectiveDesiredAccuracy())
+    private fun buildLocationRequest(stationary: Boolean = isStationaryContinuous): TraceletLocationRequest {
+        val priority = accuracyToPriority(effectiveDesiredAccuracy(stationary))
         val deferTime = config.getDeferTime().toLong()
+        val stationaryInterval = stationaryContinuousInterval(stationary)
+        val interval = effectiveUpdateInterval(stationaryInterval)
 
         val isSpeedMode = config.getMotionDetectionMode() == com.ikolvi.tracelet.sdk.model.MotionDetectionMode.SPEED
         // High-accuracy geofence mode needs time-based delivery so a stationary
@@ -2219,9 +2449,10 @@ class LocationEngine(
 
         return TraceletLocationRequest(
             priority = priority,
-            intervalMillis = effectiveUpdateInterval(),
+            intervalMillis = interval,
             minUpdateDistanceMeters = distanceFilter,
-            minUpdateIntervalMillis = config.getFastestLocationUpdateInterval(),
+            minUpdateIntervalMillis = if (stationaryInterval != null)
+                interval else config.getFastestLocationUpdateInterval(),
             maxUpdateDelayMillis = if (deferTime > 0) deferTime else 0L
         )
     }
@@ -2273,14 +2504,14 @@ class LocationEngine(
     private fun reapplyProviderOptionsIfTracking() {
         if (!isTracking || isPeriodicTracking) return
         val callback = trackingCallback ?: return
+        val previousFallback = gpsFallbackActive
         try {
             fusedClient.requestLocationUpdates(
                 buildLocationRequestWithGpsFallback(), callback, Looper.getMainLooper()
             )
         } catch (e: SecurityException) {
-            TraceletLog.warning(
-                "Could not re-apply provider options for the geofence evaluator: ${e.message}"
-            )
+            gpsFallbackActive = previousFallback
+            TraceletLog.warning("Could not re-apply continuous location provider options", e)
         }
     }
 
@@ -2293,32 +2524,25 @@ class LocationEngine(
      * Wi-Fi / cell-tower fixes instead of timing out.
      */
     private fun buildLocationRequestWithGpsFallback(): TraceletLocationRequest {
-        val configuredPriority = accuracyToPriority(effectiveDesiredAccuracy())
-        val effectivePriority = if (configuredPriority == TraceletLocationPriority.PRIORITY_HIGH_ACCURACY &&
-            !isGpsProviderEnabled(context)
-        ) {
-            gpsFallbackActive = true
+        val request = buildLocationRequest()
+        val effectiveRequest = requestWithGpsFallback(request)
+        gpsFallbackActive = effectiveRequest.priority != request.priority
+        if (gpsFallbackActive) {
             TraceletLog.debug("GPS provider disabled — using BALANCED_POWER_ACCURACY (Wi-Fi/cell)")
-            TraceletLocationPriority.PRIORITY_BALANCED_POWER_ACCURACY
-        } else {
-            gpsFallbackActive = false
-            configuredPriority
         }
-
-        val deferTime = config.getDeferTime().toLong()
-        val isSpeedMode = config.getMotionDetectionMode() == com.ikolvi.tracelet.sdk.model.MotionDetectionMode.SPEED
-        // See buildLocationRequest(): geofence high-accuracy mode delivers
-        // time-based fixes so a stationary device isn't starved of crossings.
-        val distanceFilter = if (isSpeedMode || geofenceHighAccuracyMode) 0f else effectiveDistanceFilter().toFloat()
-
-        return TraceletLocationRequest(
-            priority = effectivePriority,
-            intervalMillis = config.getLocationUpdateInterval(),
-            minUpdateDistanceMeters = distanceFilter,
-            minUpdateIntervalMillis = config.getFastestLocationUpdateInterval(),
-            maxUpdateDelayMillis = if (deferTime > 0) deferTime else 0L
+        return effectiveRequest.copy(
+            intervalMillis = if (keepsStationaryStream) request.intervalMillis else config.getLocationUpdateInterval(),
         )
     }
+
+    private fun requestWithGpsFallback(request: TraceletLocationRequest): TraceletLocationRequest =
+        if (request.priority == TraceletLocationPriority.PRIORITY_HIGH_ACCURACY &&
+            !isGpsProviderEnabled(context)
+        ) {
+            request.copy(priority = TraceletLocationPriority.PRIORITY_BALANCED_POWER_ACCURACY)
+        } else {
+            request
+        }
 
     /** Returns true if the effective desired accuracy requires GPS hardware. */
     private fun isHighAccuracyConfigured(): Boolean {
@@ -2334,7 +2558,9 @@ class LocationEngine(
         gpsFallbackActive = true
 
         val callback = trackingCallback ?: return
-        val fallbackRequest = TraceletLocationRequest(
+        val fallbackRequest = if (keepsStationaryStream) {
+            buildLocationRequest().copy(priority = TraceletLocationPriority.PRIORITY_BALANCED_POWER_ACCURACY)
+        } else TraceletLocationRequest(
             priority = TraceletLocationPriority.PRIORITY_BALANCED_POWER_ACCURACY,
             intervalMillis = config.getLocationUpdateInterval(),
             minUpdateDistanceMeters = effectiveDistanceFilter().toFloat(),
@@ -2348,7 +2574,10 @@ class LocationEngine(
             val providerState = buildProviderState().toMutableMap()
             providerState["gpsFallback"] = true
             events.sendProviderChange(providerState)
-        } catch (_: SecurityException) { /* permission lost */ }
+        } catch (e: SecurityException) {
+            gpsFallbackActive = false
+            TraceletLog.warning("Could not switch continuous location to GPS fallback", e)
+        }
     }
 
     /**

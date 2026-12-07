@@ -51,6 +51,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// key off, so they cannot narrate a transition that did not happen.
     public private(set) var isContinuousStreaming = false
 
+    /// The stationary pace can keep the same Core Location stream open.
+    private(set) var isStationaryContinuousTracking = false
+
     /// When `true`, `start()`/`stop()` leave the Live Activity untouched.
     ///
     /// A `setConfig()` that changes a restart-sensitive key rebuilds the
@@ -100,6 +103,52 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// Used by the plugin to provide speed in motionchange events, since the
     /// cached CLLocation.speed may be stale, 0, or -1.
     public private(set) var lastEffectiveSpeed: Double = 0.0
+
+    struct PaceSample {
+        let location: CLLocation
+        let speed: Double
+        var age: TimeInterval { -location.timestamp.timeIntervalSinceNow }
+    }
+
+    // The pace sink also sees distance-filtered fixes; the accepted-location cache can lag behind it.
+    private(set) var lastPaceSample: PaceSample?
+
+    private var previousMotionLocation: CLLocation?
+
+    // All acquisition paths share the same evidence gate, independent of stored speed.
+    func feedSpeedMotion(_ location: CLLocation, isStartupFix: Bool = false) {
+        let age = -location.timestamp.timeIntervalSinceNow
+        guard age >= 0, age <= Self.maximumPaceFixAge else { return }
+        let previous = previousMotionLocation
+        // The same cached fix may arrive through more than one request.
+        if let previous, location.timestamp <= previous.timestamp { return }
+        previousMotionLocation = location
+        let raw = location.speed
+        var motionSpeed = -1.0
+        // A reported zero is a measurement, not a missing-speed sentinel.
+        if raw.isFinite, raw >= 0 {
+            motionSpeed = raw
+        } else if !isStartupFix, let previous {
+            let dt = location.timestamp.timeIntervalSince(previous.timestamp)
+            let accuracy = location.horizontalAccuracy
+            let previousAccuracy = previous.horizontalAccuracy
+            let gate = Double(configManager.getTrackingAccuracyThreshold())
+            // Sub-500ms deltas can turn position noise into false speed.
+            if dt >= 0.5,
+               accuracy.isFinite, previousAccuracy.isFinite,
+               accuracy > 0, previousAccuracy > 0,
+               gate <= 0 || (accuracy <= gate && previousAccuracy <= gate) {
+                let distance = location.distance(from: previous)
+                let implied = Double(configManager.getMaxImpliedSpeed())
+                if distance.isFinite, distance > 0,
+                   implied <= 0 || distance / dt <= implied {
+                    motionSpeed = distance / dt
+                }
+            }
+        }
+        lastPaceSample = PaceSample(location: location, speed: motionSpeed)
+        speedSink?(motionSpeed)
+    }
 
     /// Optional callback invoked on every accepted location (for geofenceModeHighAccuracy).
     ///
@@ -353,6 +402,16 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
 
     /// Optional callback invoked to feed raw speed to SpeedMotionManager.
     public var speedSink: ((Double) -> Void)?
+    var stationaryExitWake: (() -> Void)?
+    private let stationaryExitMonitor = StationaryExitMonitor()
+    private var stationaryExitDistance: CLLocationDistance? {
+        guard stateManager.sessionTrackingMode == .continuous,
+              configManager.getMotionDetectionMode() == .smart,
+              configManager.getStationaryTrackingMode() == .continuous,
+              !configManager.getUseSignificantChangesOnly() else { return nil }
+        let distance = configManager.getStationaryExitDistanceMeters()
+        return distance.isFinite && distance > 0 ? distance : nil
+    }
 
     /// Optional sink for the speed of every **raw** fix, before the processor's
     /// distance/accuracy/speed filters (#299).
@@ -556,12 +615,16 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     public func stop() {
+        // A new session must not derive speed across the stopped interval.
+        previousMotionLocation = nil
         // Cleared before the isTracking guard on purpose: the startup fix runs
         // while *not* tracking, so a stop() during it returns below without
         // ever reaching this line otherwise (#385). The force-accept slot goes
         // with it: it belongs to the session that took the anchor.
         startupFixPending = false
         forceAcceptNextFilteredLocation = false
+        stationaryExitMonitor.reset()
+        isStationaryContinuousTracking = false
         guard isTracking else { return }
         isTracking = false
         isPeriodicTracking = false
@@ -624,6 +687,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// or rely on `BGAppRefreshTask` as a supplementary wakeup mechanism.
     public func startPeriodic() {
         guard !isPeriodicTracking else { return }
+        isStationaryContinuousTracking = false
         isPeriodicTracking = true
         isTracking = true // so delegate callbacks are processed
         isContinuousStreaming = false
@@ -672,6 +736,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// remain active.
     public func switchToStationaryPeriodic() {
         TraceletLog.debug("[Tracelet] switchToStationaryPeriodic: stopping continuous, starting periodic timer")
+        isStationaryContinuousTracking = false
         announceContinuousStop(becoming: "stationary periodic")
         locationManager.stopUpdatingLocation()
         cancelGpsLossTimer()
@@ -689,6 +754,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// active. Background sessions remain active.
     public func switchToStationaryGeofences() {
         TraceletLog.debug("[Tracelet] switchToStationaryGeofences: stopping continuous, geofences remain active")
+        isStationaryContinuousTracking = false
         announceContinuousStop(becoming: "stationary geofences")
         locationManager.stopUpdatingLocation()
         cancelGpsLossTimer()
@@ -697,11 +763,36 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // remains active. isTracking stays true for delegate callbacks.
     }
 
-    /// Switch from stationary (periodic or geofences) back to continuous tracking.
+    /// Switch from a stationary pace back to the moving continuous request.
     ///
-    /// Stops the periodic timer and resumes `startUpdatingLocation()`.
+    /// From periodic or geofences, stops the periodic timer and resumes `startUpdatingLocation()`.
+    /// A stationary continuous stream only needs an in-place accuracy update.
     /// Background sessions remain active.
     public func switchToContinuous() {
+        if isStationaryContinuousTracking {
+            setStationaryContinuousTracking(false)
+            return
+        }
+        resumeContinuousUpdates()
+    }
+
+    func setStationaryContinuousTracking(_ stationary: Bool) {
+        let changed = isStationaryContinuousTracking != stationary
+        isStationaryContinuousTracking = stationary
+        if isContinuousStreaming {
+            applyLocationProviderOptions()
+        } else if isTracking {
+            resumeContinuousUpdates()
+        } else {
+            start()
+        }
+        if changed && isContinuousStreaming {
+            let pace = stationary ? "stationary" : "moving"
+            TraceletLog.lifecycle("location stream: continuous \(pace) — requested accuracy=\(requestedProviderAccuracy)")
+        }
+    }
+
+    private func resumeContinuousUpdates() {
         TraceletLog.debug("[Tracelet] switchToContinuous: stopping periodic, resuming continuous")
         stopPeriodicTimer()
         isPeriodicTracking = false
@@ -754,7 +845,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         armSilenceWatchdog()
         TraceletLog.lifecycle(String(
             format: "location stream: continuous updates starting — accuracy=%d distanceFilter=%.1fm%@",
-            runtimeDesiredAccuracy ?? budgetDesiredAccuracy ?? configManager.getDesiredAccuracy(),
+            requestedProviderAccuracy,
             runtimeDistanceFilter ?? budgetDistanceFilter ?? configManager.getDistanceFilter(),
             resuming ? " (resuming from a stationary park)" : ""))
     }
@@ -917,6 +1008,8 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     public func destroy() {
         stop()
         lastLocation = nil
+        lastPaceSample = nil
+        previousMotionLocation = nil
         lastGpsLocation = nil
         oneShots.removeAll()
         stopAllWatchers()
@@ -1155,7 +1248,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                 + "delivering nothing — this is not the filter rejecting fixes (#407).",
             silentFor,
             lastCallbackAt == nil ? " since the stream started" : "",
-            runtimeDesiredAccuracy ?? budgetDesiredAccuracy ?? configManager.getDesiredAccuracy(),
+            requestedProviderAccuracy,
             Double(configManager.getLocationUpdateInterval()) / 1000.0,
             runtimeDistanceFilter ?? budgetDistanceFilter ?? configManager.getDistanceFilter()))
     }
@@ -1201,8 +1294,20 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     /// this separate from ConfigManager and LocationProcessor lets callers
     /// throttle GPS acquisition temporarily without resetting track/odometer
     /// continuity or changing which delivered points are accepted.
+    private var requestedProviderAccuracy: Int {
+        if let runtimeDesiredAccuracy { return runtimeDesiredAccuracy }
+        let configuredAccuracy = budgetDesiredAccuracy ?? configManager.getDesiredAccuracy()
+        guard isStationaryContinuousTracking,
+              let stationaryAccuracy = TraceletDesiredAccuracy(rawValue: configManager.getStationaryPeriodicAccuracy()) else {
+            return configuredAccuracy
+        }
+        let normalAccuracy = TraceletDesiredAccuracy(rawValue: configuredAccuracy) ?? .high
+        // Entering the stationary pace must not undo an already coarser request.
+        return max(normalAccuracy.rawValue, stationaryAccuracy.rawValue)
+    }
+
     private func applyLocationProviderOptions() {
-        let accuracy = runtimeDesiredAccuracy ?? budgetDesiredAccuracy ?? configManager.getDesiredAccuracy()
+        let accuracy = requestedProviderAccuracy
         let avoidsSuspension = needsSuspensionSafeProviderOptions
         switch accuracy {
         case 0: locationManager.desiredAccuracy = kCLLocationAccuracyBest
@@ -1656,6 +1761,23 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         let bgTaskId = BackgroundTaskHelper.shared.begin("locationUpdate")
         defer { BackgroundTaskHelper.shared.end(bgTaskId) }
 
+        let wakesByDisplacement: Bool
+        if stateManager.enabled, isContinuousStreaming, let threshold = stationaryExitDistance {
+            wakesByDisplacement = stationaryExitMonitor.observe(
+                locations, stationary: isStationaryContinuousTracking, threshold: threshold
+            )
+        } else {
+            wakesByDisplacement = false
+        }
+        defer {
+            // Give motion and speed processing of this fix the first chance to wake tracking.
+            if wakesByDisplacement, stateManager.enabled, !stateManager.isMoving,
+               isStationaryContinuousTracking, let wake = stationaryExitWake {
+                stationaryExitMonitor.reset()
+                wake()
+            }
+        }
+
         // --- Mock location rejection (defense-in-depth) ---
         if configManager.getRejectMockLocations() && isLocationMock(location) {
             if !mockLocationWarningFired {
@@ -1688,7 +1810,8 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         if let last = lastLocation {
             distance = location.distance(from: last)
             let timeDelta = location.timestamp.timeIntervalSince(last.timestamp)
-            computedSpeed = (distance > 0 && timeDelta > 0) ? distance / timeDelta : 0.0
+            // Apply the same 500ms derivation floor to recorded speed and motion evidence.
+            computedSpeed = (distance > 0 && timeDelta >= 0.5) ? distance / timeDelta : 0.0
 
             // A derived speed is only as good as its time base, and `timeDelta > 0`
             // is satisfied by one millisecond. A session start where CoreLocation
@@ -1700,10 +1823,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             // `maxImpliedSpeed` already encodes what counts as credible movement;
             // above it this is an artefact, not a measurement. Report *no* speed
             // rather than a fabricated one. That is not #332 in reverse: this
-            // branch is only reached when the platform supplied no speed at all,
+            // fallback is only used when the platform supplied no speed at all,
             // so 0 is the pre-existing meaning of "unknown" rather than a value
-            // invented in place of a real reading. A genuinely moving device has a
-            // Doppler speed and never gets here.
+            // invented in place of a real reading. Motion uses its own evidence
+            // gate in `feedSpeedMotion`, independently of this stored-speed fallback.
             let maxImplied = Double(configManager.getMaxImpliedSpeed())
             if maxImplied > 0 && computedSpeed > maxImplied {
                 TraceletLog.debug(String(
@@ -1733,7 +1856,8 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // inside `maxImpliedSpeed` (80 m/s), so nothing discards it. A Doppler
         // reading is a real measurement and is kept; the derivation is dropped,
         // for this one fix only, which is what "no speed" already means here.
-        let effectiveSpeed = (location.speed > 0)
+        // A measured zero is also valid and must not be replaced by position drift.
+        let effectiveSpeed = (location.speed.isFinite && location.speed >= 0)
             ? location.speed
             : (isStartupFix ? 0.0 : computedSpeed)
 
@@ -1796,18 +1920,17 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         // `result.effectiveSpeed` is the speed the processor resolved for this
         // fix whether or not it accepted it — it used to be hardcoded to 0 on
         // every rejection, which fed the machine a fabricated "stopped" for
-        // most of every drive (#332).
+        // most of every drive (#332). Motion now uses its own quality-gated
+        // evidence in `feedSpeedMotion`, independently of the recorded speed.
         //
         // The anchor keeps the measured-speed-only rule applied above: the
         // *processor* derives its own speed from its own last accepted fix
         // (`state.last_latitude`), which stop() does not clear either, so
         // `result.effectiveSpeed` re-introduces exactly the cross-session
-        // derivation that `effectiveSpeed` just declined. Left alone it would
-        // overturn the pace `start()` committed a few lines before asking for
-        // the anchor — 8 m/s is well above `speedMovingThreshold` (1.5 m/s) —
-        // which is the silent override of a committed pace #344 exists to
-        // prevent (#385).
-        let motionSpeed = isStartupFix ? effectiveSpeed : result.effectiveSpeed
+        // derivation that `effectiveSpeed` just declined. Keep that derivation
+        // out of the recorded speed too; motion separately uses measured-only
+        // startup evidence so it cannot overturn the committed pace (#385).
+        let recordedSpeed = isStartupFix ? effectiveSpeed : result.effectiveSpeed
         // Only a *current* fix may tell the pace machine how fast we are going.
         //
         // Core Location delivers a cached fix as soon as updates restart, and
@@ -1828,10 +1951,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                 // report is actually describing.
                 TraceletLog.lifecycle(String(
                     format: "pace: a current fix again after %d stale one(s) — speed=%.2f m/s",
-                    staleFixesSincePace, motionSpeed))
+                    staleFixesSincePace, recordedSpeed))
                 staleFixesSincePace = 0
             }
-            speedSink?(motionSpeed)
+            feedSpeedMotion(location, isStartupFix: isStartupFix)
         } else {
             staleFixesSincePace += 1
             // Once per run of stale fixes, not once per fix: the run is the
@@ -1841,7 +1964,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                     format: "pace: ignoring a %.1fs-old fix's speed (%.2f m/s) — a reading older "
                         + "than %.0fs says nothing about the current pace, and letting it "
                         + "through stood a just-woken session back down",
-                    fixAge, motionSpeed, Self.maximumPaceFixAge))
+                    fixAge, recordedSpeed, Self.maximumPaceFixAge))
             }
         }
 
@@ -1885,7 +2008,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             // identical in a log, and telling them apart is the whole diagnosis.
             TraceletLog.debug(String(
                 format: "[Tracelet] Location filtered by Rust processor: %@ "
-                    + "(speed=%.2f m/s fed to speed motion, acc=%.1fm, "
+                    + "(speed=%.2f m/s processor speed, acc=%.1fm, "
                     + "moved=%.1fm vs gate=%.1fm, anchor=%.0fs, thresholds df=%.1f/acc=%d/spd=%d)",
                 result.reason ?? "unknown", result.effectiveSpeed, result.accuracy,
                 result.distance, result.effectiveDistanceFilter, result.anchorAgeSeconds,
@@ -1906,12 +2029,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             stateManager.addOdometer(distance: result.odometerDelta)
         }
 
-        // `motionSpeed`, not `result.effectiveSpeed`: this property is read as
-        // the session's current speed, and startSpeedMotionManager() seeds the
-        // machine with it — so an anchor's derived value would reach the
-        // machine one session later through that door even though the sink
-        // above declined it (#385).
-        lastEffectiveSpeed = motionSpeed
+        // `recordedSpeed`, not `result.effectiveSpeed`: this property is read as
+        // the session's current speed, so keep an anchor's cross-session derived
+        // value out of this cache as well (#385).
+        lastEffectiveSpeed = recordedSpeed
 
         // Persist last periodic coordinates for cross-restart odometer
         if isPeriodicTracking {
@@ -1925,10 +2046,10 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         }
         stateManager.lastLocationTime = Date().timeIntervalSince1970 * 1000
 
-        // `motionSpeed` is identical to result.effectiveSpeed for every fix but
+        // `recordedSpeed` is identical to result.effectiveSpeed for every fix but
         // the anchor, which reports what was measured rather than what was
         // derived (#385).
-        let locationMap = buildLocationMap(location, speed: motionSpeed, smoothedLat: smoothedLat, smoothedLng: smoothedLng)
+        let locationMap = buildLocationMap(location, speed: recordedSpeed, smoothedLat: smoothedLat, smoothedLng: smoothedLng)
 
         // Fire one-shot callbacks
         fireOneShots(location)

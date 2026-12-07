@@ -46,7 +46,7 @@ class LocationServiceForegroundRecreateTest {
 
     @After
     fun tearDown() {
-        try { controller?.destroy() } catch (_: Throwable) {}
+        controller?.destroy()
         controller = null
         lifecycle.currentState = Lifecycle.State.CREATED
         ConfigManager.getInstance(context).reset(null)
@@ -84,7 +84,10 @@ class LocationServiceForegroundRecreateTest {
         createInBackground()
         lifecycle.currentState = Lifecycle.State.STARTED
         val sdk = com.ikolvi.tracelet.sdk.TraceletSdk.getInstance(context)
+        // initialize requires a sender; this case must not depend on another test warming the singleton.
+        sdk.setEventSender(com.ikolvi.tracelet.sdk.ListenerEventSender())
         sdk.initialize()
+        kotlin.test.assertTrue(sdk.awaitInit(), "the fixture must finish native initialization before using its engine")
 
         LocationService.start(context)
         // What start() does next for a parked SMART session (#448).

@@ -670,7 +670,7 @@ class TraceletSdk private constructor(private val context: Context) {
                         return
                     }
                     val useForeground = configManager.isForegroundServiceEnabled()
-                    if (useForeground) {
+                    if (useForeground || locationEngine.keepsStationaryStream) {
                         LocationService.switchToContinuous(locationEngine, stateManager)
                     } else {
                         PeriodicLocationWorker.cancel(context)
@@ -738,6 +738,19 @@ class TraceletSdk private constructor(private val context: Context) {
                     }
                     // Dispatch motionchange event so Flutter UI updates _isMoving
                     stateManager.isMoving = false
+                    val locationMap = locationEngine.getLastLocation()?.let {
+                        locationEngine.enrichLocation(it, "motionchange")
+                    } ?: mapOf("is_moving" to false)
+                    eventSender.sendMotionChange(locationMap)
+                }
+
+                override fun switchToStationaryContinuous() {
+                    if (!locationEngine.keepsStationaryStream) return
+                    if (configManager.getMotionDetectionMode() == com.ikolvi.tracelet.sdk.model.MotionDetectionMode.SMART) {
+                        smartMotionCoordinator.onSpeedStateChange(false)
+                        return
+                    }
+                    LocationService.switchToStationaryContinuous(locationEngine, stateManager)
                     val locationMap = locationEngine.getLastLocation()?.let {
                         locationEngine.enrichLocation(it, "motionchange")
                     } ?: mapOf("is_moving" to false)
@@ -1151,7 +1164,8 @@ class TraceletSdk private constructor(private val context: Context) {
                         "from the last resolved speed, which could only overrule it",
                 )
             } else if (locationEngine.getLastLocation() != null) {
-                speedMotionManager.onLocation(locationEngine.lastEffectiveSpeed)
+                // The accepted fix may already have voted; reuse the freshness and deduplication gates.
+                locationEngine.getLastLocation()?.let { locationEngine.feedSpeedMotion(it) }
             } else {
                 com.ikolvi.tracelet.sdk.util.TraceletLog.lifecycle(
                     "pace: no fix resolved in this process yet — not seeding the machine " +
@@ -1200,6 +1214,7 @@ class TraceletSdk private constructor(private val context: Context) {
                     speedMotionManager.getCurrentState() != "stationary",
                 )
             }
+            locationEngine.stationaryExitWake = { speedMotionManager.onManualPaceChange(true) }
             locationEngine.speedMotionSpeedSink = { speed -> speedMotionManager.onLocation(speed) }
             
             // Seed the machine with the last GPS speed this process actually
@@ -1235,7 +1250,8 @@ class TraceletSdk private constructor(private val context: Context) {
                         "from the last resolved speed, which could only overrule it",
                 )
             } else if (locationEngine.getLastLocation() != null) {
-                speedMotionManager.onLocation(locationEngine.lastEffectiveSpeed)
+                // The accepted fix may already have voted; reuse the freshness and deduplication gates.
+                locationEngine.getLastLocation()?.let { locationEngine.feedSpeedMotion(it) }
             } else {
                 com.ikolvi.tracelet.sdk.util.TraceletLog.lifecycle(
                     "pace: no fix resolved in this process yet — not seeding the machine " +
@@ -1271,6 +1287,10 @@ class TraceletSdk private constructor(private val context: Context) {
             locationEngine.start()
         } else {
             changePace(false)
+            // Fresh stationary starts can deduplicate both inputs without applying Low to the stream.
+            if (locationEngine.keepsStationaryStream) {
+                LocationService.switchToStationaryContinuous(locationEngine, stateManager)
+            }
             // A session that starts stationary runs no stream — that is the
             // point of the branch. A fence the OS cannot resolve is decided
             // *from* that stream (#355), so one already stored at start() would
@@ -1376,6 +1396,7 @@ class TraceletSdk private constructor(private val context: Context) {
             locationEngine.onLocationUpdate = null
             locationEngine.onRawGeofenceLocation = null
             locationEngine.geofenceHighAccuracyMode = false
+            locationEngine.stationaryExitWake = null
             locationEngine.speedMotionSpeedSink = null
         }
         if (::geofenceManager.isInitialized) {
@@ -1959,6 +1980,9 @@ class TraceletSdk private constructor(private val context: Context) {
         updateBootReceiverState()
         syncConfigToRustFlat()
         checkSyncProvider()
+        if (oldConfig["releaseWakelockWhenStationary"] != merged["releaseWakelockWhenStationary"]) {
+            LocationService.updateWakelock()
+        }
         return stateManager.toMap(merged)
     }
 
@@ -3573,23 +3597,6 @@ class TraceletSdk private constructor(private val context: Context) {
             // while still allowing the system to wake from stationary when the
             // coordinator determines real movement has begun.
             val action = smartMotionCoordinator.onAccelStateChange(isMoving)
-            
-            if (configManager.isForegroundServiceEnabled()) {
-                if (isMoving) {
-                    // Re-assert the wakelock on the moving transition (idempotent
-                    // if already held) so CPU stays awake during active tracking.
-                    LocationService.acquireWakelock(context)
-                } else if (configManager.getReleaseWakelockWhenStationary() &&
-                    motionDetector.getSensors()["significantMotion"] == true
-                ) {
-                    // Drop the wakelock when stationary to save battery — but only
-                    // when the hardware TYPE_SIGNIFICANT_MOTION wake-up sensor is
-                    // present, so the device can still wake from Doze on real
-                    // movement. Without it we keep the wakelock (safe default) to
-                    // avoid stranding the detector in the stationary state (#162).
-                    LocationService.releaseWakelock(context)
-                }
-            }
             
             if (action == uniffi.tracelet_core.CoordinatorAction.SWITCH_TO_CONTINUOUS) {
                 if (::speedMotionManager.isInitialized) {

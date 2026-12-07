@@ -37,6 +37,8 @@ public class TraceletIosPlugin: NSObject, FlutterPlugin, DartSyncInterceptor {
     /// in PluginSecondaryEngineGuardTests.
     static var primaryInstance: TraceletIosPlugin?
 
+    private static let recordingPausedKey = "com.tracelet.recording_paused"
+
     private var eventDispatcher: PluginEventDispatcher!
     private var headlessRunner: HeadlessRunner!
     private var syncBodyChannel: FlutterMethodChannel!
@@ -151,6 +153,41 @@ public class TraceletIosPlugin: NSObject, FlutterPlugin, DartSyncInterceptor {
         let hostApiHeadless = isPrimary ? instance.headlessRunner! : HeadlessRunner()
         let hostApi = TraceletHostApiImpl(headlessRunner: hostApiHeadless)
         TraceletHostApiSetup.setUp(binaryMessenger: registrar.messenger(), api: hostApi)
+
+        let recoveryChannel = FlutterMethodChannel(
+            name: "com.tracelet/recording_restore",
+            binaryMessenger: registrar.messenger()
+        )
+        recoveryChannel.setMethodCallHandler { call, result in
+            switch call.method {
+            case "isRecordingPaused":
+                result(UserDefaults.standard.bool(forKey: Self.recordingPausedKey))
+                return
+            case "setRecordingPaused":
+                guard let paused = call.arguments as? Bool else {
+                    result(FlutterError(code: "ARGUMENT", message: "Expected a pause flag", details: nil))
+                    return
+                }
+                UserDefaults.standard.set(paused, forKey: Self.recordingPausedKey)
+                result(nil)
+                return
+            case "isRecordingRestored":
+                break
+            default:
+                result(FlutterMethodNotImplemented)
+                return
+            }
+            let sdk = TraceletSdk.shared
+            // This query is for handoff before Dart calls ready(). The persisted
+            // launch flag alone cannot tell whether this process is tracking.
+            guard !sdk.isReadyState, let state = sdk.stateManager else {
+                result(false)
+                return
+            }
+            result(state.enabled && state.didLaunchInBackground
+                && state.sessionTrackingMode == .continuous
+                && sdk.locationEngine?.isTracking == true)
+        }
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
@@ -187,11 +224,29 @@ public class TraceletIosPlugin: NSObject, FlutterPlugin, DartSyncInterceptor {
     ) -> Bool {
         let launchedForLocation = (launchOptions?[UIApplication.LaunchOptionsKey.location] as? Bool) == true
         TraceletSdk.shared.logger.debug("didFinishLaunchingWithOptions: launchedForLocation=\(launchedForLocation)")
+        let backgroundWithoutOptions = launchOptions == nil && application.applicationState == .background
+        guard launchedForLocation || backgroundWithoutOptions else { return true }
+        guard !UserDefaults.standard.bool(forKey: Self.recordingPausedKey) else { return true }
         if launchedForLocation {
             TraceletSdk.shared.logger.debug("Killed-state relaunch detected — calling autoResumeTracking()")
             sdk.autoResumeTracking()
+        } else {
+            restoreContinuousTrackingOnBackgroundLaunch()
         }
         return true
+    }
+
+    // UIScene can launch without the legacy .location key.
+    func restoreContinuousTrackingOnBackgroundLaunch() {
+        let state = sdk.stateManager
+        guard state?.enabled == true,
+              state?.sessionTrackingMode == .continuous,
+              sdk.configManager?.getStopOnTerminate() == false,
+              sdk.locationEngine?.isTracking == false,
+              sdk.locationEngine?.getAuthorizationStatus() == 3 else { return } // Always
+
+        sdk.logger.lifecycle("relaunch: attempting to restore continuous tracking on background launch")
+        sdk.autoResumeTracking()
     }
 
     // MARK: - UIApplicationDelegate (will terminate)

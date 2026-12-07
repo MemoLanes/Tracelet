@@ -16,8 +16,8 @@ import com.ikolvi.tracelet.sdk.util.TraceletLogger
  *
  * Implements a Logical OR:
  * If EITHER sensor detects motion, the app stays in continuous tracking mode.
- * If BOTH sensors detect stationary, the app stops continuous tracking and relies
- * on Geofences/periodic wakeups to save battery.
+ * If BOTH sensors detect stationary, the app applies the configured stationary
+ * tracking strategy.
  */
 class SmartMotionCoordinator(
     private val context: Context,
@@ -46,24 +46,20 @@ class SmartMotionCoordinator(
     fun onAccelStateChange(isMoving: Boolean): uniffi.tracelet_core.CoordinatorAction {
         val action = coreCoordinator.onAccelStateChange(isMoving)
         logger.debug("SmartMotionCoordinator: onAccelStateChange -> isMoving=$isMoving, action=$action, isAccelMoving=${coreCoordinator.isAccelMoving()}, isSpeedMoving=${coreCoordinator.isSpeedMoving()}")
-        handleAction(action)
+        // SPEED callbacks also use this coordinator; only Smart owns the combined pace.
+        if (configManager.getMotionDetectionMode() == com.ikolvi.tracelet.sdk.model.MotionDetectionMode.SMART) {
+            stateManager.isMoving = isAccelMoving || isSpeedMoving
+        }
+        handleAction(action, "accel")
         return action
     }
-
-    /**
-     * Whether the last tremor decision declined a stale speed, so the lifecycle
-     * entry below fires once per run rather than once per call — the run is the
-     * event, mirroring `staleFixesSincePace` in [LocationEngine].
-     */
-    private var declinedStaleTremorSpeed = false
 
     /**
      * The last speed this process resolved, or `null` when it has resolved none
      * — or when the one it has is too old to describe *now*.
      *
-     * [LocationEngine.lastEffectiveSpeed] and `lastLocation` are written
-     * together on every accepted fix, so a null location is exactly "no fix has
-     * been accepted in this process" — which is *unknown*, not zero.
+     * [LocationEngine.lastPaceSample] carries the latest pace evidence, including
+     * distance-filtered fixes. A missing or unusable sample is *unknown*, not zero.
      *
      * The age gate is the same one the pace sink applies
      * ([LocationEngine.MAX_PACE_FIX_AGE_MS]) and it exists for the same reason:
@@ -84,25 +80,26 @@ class SmartMotionCoordinator(
      */
     private val resolvedSpeed: Double?
         get() {
-            locationEngine.getLastLocation() ?: return null
-            val ageMs = locationEngine.paceFixAgeMs ?: return null
-            if (ageMs > LocationEngine.MAX_PACE_FIX_AGE_MS) {
-                if (!declinedStaleTremorSpeed) {
-                    declinedStaleTremorSpeed = true
-                    // Always-on: this is a wake being discarded, and at the
-                    // shipped log levels it left no trace at all (#318).
-                    com.ikolvi.tracelet.sdk.util.TraceletLog.lifecycle(
-                        "smart-motion: declining a ${ageMs}ms-old fix's speed " +
-                            "(${"%.4f".format(locationEngine.lastEffectiveSpeed)}m/s) for the " +
-                            "tremor override — a reading older than " +
-                            "${LocationEngine.MAX_PACE_FIX_AGE_MS}ms says nothing about now, " +
-                            "and letting it through vetoed a genuine accelerometer wake (#404)",
-                    )
-                }
-                return null
-            }
-            declinedStaleTremorSpeed = false
-            return locationEngine.lastEffectiveSpeed
+            val sample = locationEngine.lastPaceSample ?: return null
+            val accuracy = sample.location.accuracy.toDouble()
+            val threshold = configManager.getTrackingAccuracyThreshold()
+            // A stale or inaccurate fix cannot support a parked verdict.
+            if (sample.ageMs !in 0..LocationEngine.MAX_PACE_FIX_AGE_MS ||
+                !sample.speed.isFinite() || sample.speed < 0 ||
+                !sample.location.hasAccuracy() || !accuracy.isFinite() || accuracy <= 0 ||
+                (threshold > 0 && accuracy > threshold)
+            ) return null
+            return sample.speed
+        }
+
+    // Keep the triggering pace input in switch logs so field reports can distinguish false speed from sensor motion.
+    private val speedEvidence: String
+        get() {
+            val sample = locationEngine.lastPaceSample ?: return "lastSpeed=unknown paceSample=none"
+            val location = sample.location
+            val rawSpeed = if (location.hasSpeed()) location.speed.toString() else "unknown"
+            return "lastSpeed=${resolvedSpeed ?: "unknown"}m/s rawSpeed=$rawSpeed " +
+                "fixAgeMs=${sample.ageMs} accuracyM=${location.accuracy}"
         }
 
     /**
@@ -115,23 +112,28 @@ class SmartMotionCoordinator(
             // still reports moving. This could be:
             //   a) Hand tremor while physically still (GPS speed ≈ 0 m/s)
             //   b) Walking slowly (GPS speed 0.3-0.5 m/s, below speed threshold)
-            // Only override accel for case (a) — truly near-zero GPS speed.
+            // When enabled, only override accel for case (a) — truly near-zero GPS speed.
             // For case (b), trust the accelerometer: the user IS moving.
             //
             // #333: this used to read the raw `Location.speed`, which reports
             // 0.0 on a fix that carries no speed at all, so an unknown speed
             // passed the near-zero test and overruled a positive motion signal
-            // on missing data. `lastEffectiveSpeed` is the resolved value — it
-            // falls back to a distance/time derivation exactly when the platform
+            // on missing data. `resolvedSpeed` reads the pace evidence — it
+            // falls back to a gated distance/time derivation when the platform
             // reading is absent — and no resolved speed at all now leaves the
             // accelerometer standing rather than silently siding against it.
-            val lastSpeed = resolvedSpeed
+            com.ikolvi.tracelet.sdk.util.TraceletLog.lifecycle(
+                "smart-motion: speed stationary while accel moving — " +
+                    "enableGpsTremorOverride=${configManager.getEnableGpsTremorOverride()} $speedEvidence",
+            )
+            // Low GPS speed cannot distinguish a slow walk from hand tremor.
+            val lastSpeed = if (configManager.getEnableGpsTremorOverride()) resolvedSpeed else null
             when {
                 lastSpeed == null ->
-                    logger.info("SmartMotionCoordinator: no GPS speed resolved yet — trusting accel, staying continuous.")
+                    logger.info("SmartMotionCoordinator: GPS tremor override disabled or no usable speed — trusting accel, staying continuous.")
                 lastSpeed <= TREMOR_SPEED_THRESHOLD -> {
                     logger.info("SmartMotionCoordinator: GPS speed near zero ($lastSpeed m/s) but accel moving — overriding accel to false (hand tremor).")
-                    // Through [onAccelStateChange], so the action this produces
+                    // Through [handleAction], so the action this produces
                     // is *handled*. The accel flag is the second half of the OR:
                     // when the speed flag is already stationary, flipping it here
                     // is the transition that carries the whole stop decision.
@@ -141,7 +143,8 @@ class SmartMotionCoordinator(
                     // it would have flipped was already false — so nothing was
                     // ever handled, the engine was never told, and continuous GPS
                     // ran on a parked device for the rest of the session (#409).
-                    overrideAction = onAccelStateChange(false)
+                    overrideAction = coreCoordinator.onAccelStateChange(false)
+                    handleAction(overrideAction, "gps_tremor_override")
                 }
                 else ->
                     // Always-on: this is the decision that decides whether a
@@ -161,7 +164,11 @@ class SmartMotionCoordinator(
         }
         val action = coreCoordinator.onSpeedStateChange(isMoving)
         logger.debug("SmartMotionCoordinator: onSpeedStateChange -> isMoving=$isMoving, action=$action, isAccelMoving=${coreCoordinator.isAccelMoving()}, isSpeedMoving=${coreCoordinator.isSpeedMoving()}, overrideAction=$overrideAction")
-        handleAction(action)
+        // Publish Smart's OR even on a deduplicated edge, without overwriting SPEED's own pace.
+        if (configManager.getMotionDetectionMode() == com.ikolvi.tracelet.sdk.model.MotionDetectionMode.SMART) {
+            stateManager.isMoving = isAccelMoving || isSpeedMoving
+        }
+        handleAction(action, "speed")
     }
 
     /**
@@ -169,10 +176,10 @@ class SmartMotionCoordinator(
      */
     fun onManualPaceChange(isMoving: Boolean) {
         val accelAction = coreCoordinator.onAccelStateChange(isMoving)
-        handleAction(accelAction)
+        handleAction(accelAction, "manual")
         
         val speedAction = coreCoordinator.onSpeedStateChange(isMoving)
-        handleAction(speedAction)
+        handleAction(speedAction, "manual")
     }
     
     /**
@@ -262,7 +269,7 @@ class SmartMotionCoordinator(
                 "speedMoving=${coreCoordinator.isSpeedMoving()} " +
                 "streaming=${locationEngine.isTracking}",
         )
-        handleAction(action)
+        handleAction(action, "reconcile")
     }
 
     fun syncCurrentMode() {
@@ -292,7 +299,11 @@ class SmartMotionCoordinator(
                 // `isTracking` alone breaks the other direction: this runs before
                 // start() starts the engine, so a moving start would sync
                 // stationary and then stream — the same wedge, mirrored.
-                if (stateManager.isMoving || locationEngine.isTracking) {
+                if (locationEngine.isStationaryContinuous) {
+                    // The Rust coordinator models the parked pace, not the
+                    // provider subscription. A low-accuracy stream is parked.
+                    stationaryMode
+                } else if (stateManager.isMoving || locationEngine.isTracking) {
                     uniffi.tracelet_core.TrackingMode.CONTINUOUS
                 } else {
                     stationaryMode
@@ -346,21 +357,20 @@ class SmartMotionCoordinator(
      * asked of any "it stopped tracking while I was moving" report, and at the
      * shipped log levels the answer was not recorded anywhere.
      */
-    private fun recordModeSwitch(mode: String) {
-        val speedText = resolvedSpeed?.toString() ?: "unknown"
+    private fun recordModeSwitch(mode: String, trigger: String) {
         com.ikolvi.tracelet.sdk.util.TraceletLog.lifecycle(
-            "smart-motion: switching to $mode — accelMoving=${coreCoordinator.isAccelMoving()} " +
-                "speedMoving=${coreCoordinator.isSpeedMoving()} lastSpeed=${speedText}m/s",
+            "smart-motion: switching to $mode — trigger=$trigger accelMoving=${coreCoordinator.isAccelMoving()} " +
+                "speedMoving=${coreCoordinator.isSpeedMoving()} $speedEvidence",
         )
     }
 
-    private fun handleAction(action: uniffi.tracelet_core.CoordinatorAction) {
+    private fun handleAction(action: uniffi.tracelet_core.CoordinatorAction, trigger: String) {
         when (action) {
             uniffi.tracelet_core.CoordinatorAction.SWITCH_TO_CONTINUOUS -> {
-                recordModeSwitch("CONTINUOUS")
+                recordModeSwitch("CONTINUOUS", trigger)
                 val useForeground = configManager.isForegroundServiceEnabled()
                 logger.debug("SmartMotionCoordinator: SWITCH_TO_CONTINUOUS — useForeground=$useForeground")
-                if (useForeground) {
+                if (useForeground || locationEngine.keepsStationaryStream) {
                     LocationService.switchToContinuous(locationEngine, stateManager)
                 } else {
                     PeriodicLocationWorker.cancel(context)
@@ -377,7 +387,7 @@ class SmartMotionCoordinator(
                 events.sendMotionChange(locationMap)
             }
             uniffi.tracelet_core.CoordinatorAction.SWITCH_TO_STATIONARY_GEOFENCES -> {
-                recordModeSwitch("STATIONARY_GEOFENCES")
+                recordModeSwitch("STATIONARY_GEOFENCES", trigger)
                 val useForeground = configManager.isForegroundServiceEnabled()
                 if (useForeground) {
                     LocationService.switchToStationaryGeofences(locationEngine, stateManager, configManager)
@@ -397,10 +407,12 @@ class SmartMotionCoordinator(
                 events.sendMotionChange(locationMap)
             }
             uniffi.tracelet_core.CoordinatorAction.SWITCH_TO_STATIONARY_PERIODIC -> {
-                recordModeSwitch("STATIONARY_PERIODIC")
+                val keepStreaming = locationEngine.keepsStationaryStream
+                recordModeSwitch(if (keepStreaming) "STATIONARY_CONTINUOUS" else "STATIONARY_PERIODIC", trigger)
                 val useForeground = configManager.isForegroundServiceEnabled()
-                logger.debug("SmartMotionCoordinator: SWITCH_TO_STATIONARY_PERIODIC — useForeground=$useForeground")
-                if (useForeground) {
+                if (keepStreaming) {
+                    LocationService.switchToStationaryContinuous(locationEngine, stateManager)
+                } else if (useForeground) {
                     LocationService.switchToStationaryPeriodic(locationEngine, configManager, stateManager)
                 } else {
                     locationEngine.stop()
@@ -421,7 +433,7 @@ class SmartMotionCoordinator(
                     }
                 }
                 stateManager.isMoving = false
-                logger.debug("SmartMotionCoordinator: SWITCH_TO_STATIONARY_PERIODIC — calling motionDetector.onManualPaceChange(false)")
+                logger.debug("SmartMotionCoordinator: parked — calling motionDetector.onManualPaceChange(false)")
                 motionDetector.onManualPaceChange(false)
                 
                 val locationMap = locationEngine.getLastLocation()?.let {
