@@ -193,6 +193,19 @@ final class SmartMotionCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.isAccelMoving)
     }
 
+    func testSpeedFilteredZeroSpeedCannotOverrideMovingAcceleration() {
+        _ = sdk.configManager.setConfig(["maxImpliedSpeed": 20])
+        enterSession(mode: .continuous, isMoving: true)
+        coordinator.onAccelStateChange(isMoving: true)
+        deliverFix(speed: 3, age: 1)
+        deliverFix(speed: 0, latitude: 36.703)
+
+        XCTAssertEqual(sdk.locationEngine.lastPaceSample?.filterReason, "SPEED_FILTER")
+        XCTAssertEqual(sdk.locationEngine.lastPaceSample?.speed, 0)
+        XCTAssertEqual(coordinator.onSpeedStateChange(isMoving: false), .none)
+        XCTAssertTrue(coordinator.isAccelMoving)
+    }
+
     func testDisabledTremorOverrideWaitsForTheAccelerometer() {
         _ = sdk.configManager.setConfig(["motion": ["enableGpsTremorOverride": false]])
         enterSession(mode: .continuous, isMoving: true)

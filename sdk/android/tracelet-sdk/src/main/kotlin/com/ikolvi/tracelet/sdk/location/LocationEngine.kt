@@ -183,7 +183,11 @@ class LocationEngine(
     } ?: emptyMap()
 
     // All acquisition paths share the same evidence gate, independent of stored speed.
-    internal fun feedSpeedMotion(location: Location, isStartupFix: Boolean = false) {
+    internal fun feedSpeedMotion(
+        location: Location,
+        isStartupFix: Boolean = false,
+        filterReason: String? = null,
+    ) {
         val ageMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
         if (ageMs !in 0..MAX_PACE_FIX_AGE_MS) return
         val previous = previousMotionLocation
@@ -240,7 +244,7 @@ class LocationEngine(
                 }
             }
         }
-        lastPaceSample = PaceSample(Location(location), motionSpeed, source = source, reason = reason)
+        lastPaceSample = PaceSample(Location(location), motionSpeed, filterReason = filterReason, source = source, reason = reason)
         // Persist evidence changes without writing one lifecycle log for every fix.
         if (reason != lastMotionReason) {
             TraceletLog.lifecycle("pace evidence: source=$source reason=$reason motionSpeed=$motionSpeed " +
@@ -1935,7 +1939,7 @@ class LocationEngine(
                 )
                 staleFixesSincePace = 0
             }
-            feedSpeedMotion(location, isStartupFix)
+            feedSpeedMotion(location, isStartupFix, filterReason = result.reason)
         } else {
             staleFixesSincePace++
             // Once per run of stale fixes, not once per fix: the run is the

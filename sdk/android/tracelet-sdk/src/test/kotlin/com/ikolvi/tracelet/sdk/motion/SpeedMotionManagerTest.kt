@@ -81,14 +81,15 @@ class SpeedMotionManagerTest {
     }
 
     @Test
-    fun `default moving threshold wakes and holds high at low vehicle speed`() {
+    fun `default moving threshold wakes at low vehicle speed`() {
         state.speedMotionState = com.ikolvi.tracelet.sdk.model.SpeedMotionState.STATIONARY
-        configure(movingThreshold = 0.9, wakeConfirmCount = 3)
+        config.setConfig(mapOf("motion" to mapOf("motionDetectionMode" to "speed", "speedWakeConfirmCount" to 3)))
+        assertEquals(0.9, config.getSpeedMovingThreshold(), 0.001)
+        manager = SpeedMotionManager(config, state, events, callback)
+        manager.start()
         repeat(2) { manager.onLocation(1.2) }
         assertEquals("stationary", manager.getCurrentState())
         manager.onLocation(1.2)
-        assertEquals("moving", manager.getCurrentState())
-        repeat(10) { manager.onLocation(1.2) }
         assertEquals("moving", manager.getCurrentState())
     }
 

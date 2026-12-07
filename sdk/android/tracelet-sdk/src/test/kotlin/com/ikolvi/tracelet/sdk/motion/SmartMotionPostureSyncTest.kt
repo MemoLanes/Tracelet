@@ -424,6 +424,29 @@ class SmartMotionPostureSyncTest {
         assertTrue(engine.isTracking)
     }
 
+    @Test
+    fun `a speed-filtered zero-speed fix cannot override moving acceleration`() {
+        config.setConfig(mapOf("maxImpliedSpeed" to 20))
+        state.isMoving = true
+        coordinator.syncCurrentMode()
+        coordinator.onAccelStateChange(true)
+        engine.start()
+        idle()
+
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(2))
+        val callback = requireNotNull(client.callback)
+        callback.onLocationResult(listOf(evidenceFix(3f, ageMs = 1000)))
+        idle()
+        callback.onLocationResult(listOf(evidenceFix(0f, metres = 300.0)))
+        idle()
+
+        assertEquals("SPEED_FILTER", engine.lastPaceSample?.filterReason)
+        assertEquals(0.0, requireNotNull(engine.lastPaceSample).speed, 0.001)
+        coordinator.onSpeedStateChange(false)
+        assertTrue(coordinator.isAccelMoving)
+        assertTrue(state.isMoving)
+    }
+
     private fun evidenceFix(speed: Float?, metres: Double = 0.0, ageMs: Long = 0, accuracyM: Float = 5f, providerName: String = "gps", uncertainty: Float? = null) =
         Location(providerName).apply {
             latitude = 36.7 + metres / 111_320

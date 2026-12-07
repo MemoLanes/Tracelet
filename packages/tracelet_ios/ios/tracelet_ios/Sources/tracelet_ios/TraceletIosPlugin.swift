@@ -279,17 +279,22 @@ public class TraceletIosPlugin: NSObject, FlutterPlugin, DartSyncInterceptor {
             TraceletSdk.shared.logger.debug("Killed-state relaunch detected — calling autoResumeTracking()")
             sdk.autoResumeTracking()
         } else {
-            // UIScene can launch without the legacy .location key.
-            let state = sdk.stateManager
-            if state?.enabled == true,
-               state?.sessionTrackingMode == .continuous,
-               sdk.configManager?.getStopOnTerminate() == false,
-               sdk.locationEngine?.isTracking == false {
-                sdk.logger.lifecycle("relaunch: attempting to restore continuous tracking on background launch")
-                sdk.autoResumeTracking()
-            }
+            restoreContinuousTrackingOnBackgroundLaunch()
         }
         return true
+    }
+
+    // UIScene can launch without the legacy .location key.
+    func restoreContinuousTrackingOnBackgroundLaunch() {
+        let state = sdk.stateManager
+        guard state?.enabled == true,
+              state?.sessionTrackingMode == .continuous,
+              sdk.configManager?.getStopOnTerminate() == false,
+              sdk.locationEngine?.isTracking == false,
+              sdk.locationEngine?.getAuthorizationStatus() == 3 else { return } // Always
+
+        sdk.logger.lifecycle("relaunch: attempting to restore continuous tracking on background launch")
+        sdk.autoResumeTracking()
     }
 
     // MARK: - UIApplicationDelegate (will terminate)

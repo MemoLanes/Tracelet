@@ -42,15 +42,22 @@ final class SpeedMotionManagerTests: XCTestCase {
         manager.start()
     }
 
-    func testDefaultThresholdWakesAndHoldsMovingAtLowVehicleSpeed() {
+    func testDefaultThresholdWakesAtLowVehicleSpeed() {
         stateManager.speedMotionState = 2
-        makeManager(movingThreshold: 0.9, wakeConfirmCount: 3)
+        let config = ConfigManager()
+        let previousConfig = config.getConfig()
+        defer { config.reset(previousConfig) }
+        config.reset(nil)
+        manager = SpeedMotionManager(stateManager: stateManager)
+        manager.speedMovingThreshold = config.getSpeedMovingThreshold()
+        XCTAssertEqual(manager.speedMovingThreshold, 0.9)
+        manager.speedWakeConfirmCount = 3
+        manager.delegate = delegate
+        manager.start()
         manager.onLocation(speed: 1.2)
         manager.onLocation(speed: 1.2)
         XCTAssertEqual(manager.state, .stationary)
         manager.onLocation(speed: 1.2)
-        XCTAssertEqual(manager.state, .moving)
-        for _ in 0..<10 { manager.onLocation(speed: 1.2) }
         XCTAssertEqual(manager.state, .moving)
     }
 

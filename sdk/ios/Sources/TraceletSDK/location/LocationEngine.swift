@@ -131,7 +131,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     // All acquisition paths share the same evidence gate, independent of stored speed.
-    func feedSpeedMotion(_ location: CLLocation, isStartupFix: Bool = false) {
+    func feedSpeedMotion(_ location: CLLocation, isStartupFix: Bool = false, filterReason: String? = nil) {
         let age = -location.timestamp.timeIntervalSinceNow
         guard age >= 0, age <= Self.maximumPaceFixAge else { return }
         let previous = previousMotionLocation
@@ -180,7 +180,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                 }
             }
         }
-        lastPaceSample = PaceSample(location: location, speed: motionSpeed, filterReason: nil, source: source, reason: reason)
+        lastPaceSample = PaceSample(location: location, speed: motionSpeed, filterReason: filterReason, source: source, reason: reason)
         // Persist evidence changes without writing one lifecycle log for every fix.
         if reason != lastMotionReason {
             TraceletLog.lifecycle("pace evidence: source=\(source) reason=\(reason) motionSpeed=\(motionSpeed) "
@@ -1952,7 +1952,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                     staleFixesSincePace, recordedSpeed))
                 staleFixesSincePace = 0
             }
-            feedSpeedMotion(location, isStartupFix: isStartupFix)
+            feedSpeedMotion(location, isStartupFix: isStartupFix, filterReason: result.reason)
         } else {
             staleFixesSincePace += 1
             // Once per run of stale fixes, not once per fix: the run is the

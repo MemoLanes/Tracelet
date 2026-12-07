@@ -294,6 +294,7 @@ await tl.Tracelet.ready(tl.Config(
     fastestLocationUpdateInterval: 1000,
   ),
   motion: tl.MotionConfig(
+    motionDetectionMode: tl.MotionDetectionMode.smart,
     stationaryTrackingMode: tl.StationaryTrackingMode.continuous,
     stationaryPeriodicAccuracy: tl.DesiredAccuracy.low,
   ),
