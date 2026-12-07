@@ -213,9 +213,9 @@ class PeriodicLocationWorker(
                 dispatchLocation(locationMap)
                 TraceletLog.debug("Periodic fix: lat=${location.latitude}, lng=${location.longitude}, speed=$effectiveSpeed")
 
-                // Serialized speed may be derived; periodic fixes must use the live motion gate too.
+                // Feed speed to motion coordinators to allow wake up from stationary
                 if (sdk.isReady) {
-                    sdk.locationEngine.feedSpeedMotion(location)
+                    sdk.locationEngine.speedMotionSpeedSink?.invoke(effectiveSpeed)
                 }
             }
 

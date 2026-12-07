@@ -177,13 +177,13 @@ class SmartMotionCoordinatorTest {
     }
 
     @Test
-    fun `a rejected teleport with a zero fallback cannot overrule motion`() {
+    fun `an unknown pace sample cannot overrule motion`() {
         val location = android.location.Location("gps").apply {
             accuracy = 5f
             elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
         }
         org.mockito.Mockito.`when`(locationEngine.lastPaceSample)
-            .thenReturn(LocationEngine.PaceSample(location, 0.0, "SPEED_FILTER"))
+            .thenReturn(LocationEngine.PaceSample(location, -1.0))
         coordinator.onAccelStateChange(true)
 
         coordinator.onSpeedStateChange(false)

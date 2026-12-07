@@ -322,6 +322,7 @@ class TraceletHostApiImpl(
             put("speedWakeConfirmCount", c.motion.speedWakeConfirmCount)
             // Leave an omitted partial-update value unresolved at the bridge.
             put("enableGpsTremorOverride", c.motion.enableGpsTremorOverride)
+            put("stationaryExitDistanceMeters", c.motion.stationaryExitDistanceMeters)
         })
         put("geofence", buildMap {
             put("geofenceInitialTriggerEntry", c.geofence.geofenceInitialTriggerEntry)

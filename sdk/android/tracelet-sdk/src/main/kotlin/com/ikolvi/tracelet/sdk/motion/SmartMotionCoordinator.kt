@@ -54,15 +54,38 @@ class SmartMotionCoordinator(
         return action
     }
 
+    /**
+     * The last speed this process resolved, or `null` when it has resolved none
+     * — or when the one it has is too old to describe *now*.
+     *
+     * [LocationEngine.lastPaceSample] carries the latest pace evidence, including
+     * distance-filtered fixes. A missing or unusable sample is *unknown*, not zero.
+     *
+     * The age gate is the same one the pace sink applies
+     * ([LocationEngine.MAX_PACE_FIX_AGE_MS]) and it exists for the same reason:
+     * a stored speed says nothing about the present. Without it a parked device
+     * froze `lastEffectiveSpeed` at its last value — 0.0057 m/s in the reported
+     * trace, well under [TREMOR_SPEED_THRESHOLD] — and stationary-periodic mode
+     * produces no fresh fix to replace it *by construction*. So when the
+     * accelerometer woke on a real walk minutes later, the override read that
+     * frozen value and overruled the wake, and the session never left
+     * stationary while the app was backgrounded. Reopening the app called
+     * `ready()`, which produced a fresh fix and unwedged it — which is why this
+     * was reported as "the location indicator only appears in the foreground".
+     *
+     * An old reading is *unknown* in exactly the sense `null` already means,
+     * and routing it there is what makes the two agree: `null` leaves the
+     * accelerometer standing, where a stale near-zero actively sided against it
+     * (#404).
+     */
     private val resolvedSpeed: Double?
         get() {
             val sample = locationEngine.lastPaceSample ?: return null
             val accuracy = sample.location.accuracy.toDouble()
             val threshold = configManager.getTrackingAccuracyThreshold()
-            // A rejected-quality fix must not replace missing evidence with a parked verdict.
+            // A stale or inaccurate fix cannot support a parked verdict.
             if (sample.ageMs !in 0..LocationEngine.MAX_PACE_FIX_AGE_MS ||
                 !sample.speed.isFinite() || sample.speed < 0 ||
-                sample.filterReason !in listOf(null, "DISTANCE_FILTER", "SPARSE_FILTER") ||
                 !sample.location.hasAccuracy() || !accuracy.isFinite() || accuracy <= 0 ||
                 (threshold > 0 && accuracy > threshold)
             ) return null
@@ -74,15 +97,9 @@ class SmartMotionCoordinator(
         get() {
             val sample = locationEngine.lastPaceSample ?: return "lastSpeed=unknown paceSample=none"
             val location = sample.location
-            val source = sample.source
             val rawSpeed = if (location.hasSpeed()) location.speed.toString() else "unknown"
-            val speedAccuracy = if (android.os.Build.VERSION.SDK_INT >= 26 && location.hasSpeedAccuracy()) {
-                location.speedAccuracyMetersPerSecond.toString()
-            } else "unknown"
-            return "lastSpeed=${resolvedSpeed ?: "unknown"}m/s paceSpeed=${sample.speed}m/s " +
-                "speedSource=$source rawSpeed=$rawSpeed speedAccuracy=$speedAccuracy " +
-                "fixAgeMs=${sample.ageMs} accuracyM=${location.accuracy} provider=${location.provider} " +
-                "filterReason=${sample.filterReason ?: "accepted"}"
+            return "lastSpeed=${resolvedSpeed ?: "unknown"}m/s rawSpeed=$rawSpeed " +
+                "fixAgeMs=${sample.ageMs} accuracyM=${location.accuracy}"
         }
 
     /**
@@ -91,6 +108,20 @@ class SmartMotionCoordinator(
     fun onSpeedStateChange(isMoving: Boolean) {
         var overrideAction = uniffi.tracelet_core.CoordinatorAction.NONE
         if (!isMoving && coreCoordinator.isAccelMoving()) {
+            // Speed SM declared stationary (30s of speed < 1.5 m/s) but accel
+            // still reports moving. This could be:
+            //   a) Hand tremor while physically still (GPS speed ≈ 0 m/s)
+            //   b) Walking slowly (GPS speed 0.3-0.5 m/s, below speed threshold)
+            // When enabled, only override accel for case (a) — truly near-zero GPS speed.
+            // For case (b), trust the accelerometer: the user IS moving.
+            //
+            // #333: this used to read the raw `Location.speed`, which reports
+            // 0.0 on a fix that carries no speed at all, so an unknown speed
+            // passed the near-zero test and overruled a positive motion signal
+            // on missing data. `resolvedSpeed` reads the pace evidence — it
+            // falls back to a gated distance/time derivation when the platform
+            // reading is absent — and no resolved speed at all now leaves the
+            // accelerometer standing rather than silently siding against it.
             com.ikolvi.tracelet.sdk.util.TraceletLog.lifecycle(
                 "smart-motion: speed stationary while accel moving — " +
                     "enableGpsTremorOverride=${configManager.getEnableGpsTremorOverride()} $speedEvidence",
@@ -102,7 +133,16 @@ class SmartMotionCoordinator(
                     logger.info("SmartMotionCoordinator: GPS tremor override disabled or no usable speed — trusting accel, staying continuous.")
                 lastSpeed <= TREMOR_SPEED_THRESHOLD -> {
                     logger.info("SmartMotionCoordinator: GPS speed near zero ($lastSpeed m/s) but accel moving — overriding accel to false (hand tremor).")
-                    // Handle the accel edge too: it may carry the actual stationary switch.
+                    // Through [handleAction], so the action this produces
+                    // is *handled*. The accel flag is the second half of the OR:
+                    // when the speed flag is already stationary, flipping it here
+                    // is the transition that carries the whole stop decision.
+                    // `evaluate_state` returned SWITCH_TO_STATIONARY_PERIODIC and
+                    // the return value went unread, then the
+                    // `onSpeedStateChange` below deduped to NONE because the flag
+                    // it would have flipped was already false — so nothing was
+                    // ever handled, the engine was never told, and continuous GPS
+                    // ran on a parked device for the rest of the session (#409).
                     overrideAction = coreCoordinator.onAccelStateChange(false)
                     handleAction(overrideAction, "gps_tremor_override")
                 }

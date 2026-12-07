@@ -1214,6 +1214,7 @@ class TraceletSdk private constructor(private val context: Context) {
                     speedMotionManager.getCurrentState() != "stationary",
                 )
             }
+            locationEngine.stationaryExitWake = { speedMotionManager.onManualPaceChange(true) }
             locationEngine.speedMotionSpeedSink = { speed -> speedMotionManager.onLocation(speed) }
             
             // Seed the machine with the last GPS speed this process actually
@@ -1395,6 +1396,7 @@ class TraceletSdk private constructor(private val context: Context) {
             locationEngine.onLocationUpdate = null
             locationEngine.onRawGeofenceLocation = null
             locationEngine.geofenceHighAccuracyMode = false
+            locationEngine.stationaryExitWake = null
             locationEngine.speedMotionSpeedSink = null
         }
         if (::geofenceManager.isInitialized) {

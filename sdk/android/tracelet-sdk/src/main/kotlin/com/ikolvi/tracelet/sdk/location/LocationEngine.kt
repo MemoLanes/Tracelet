@@ -155,13 +155,7 @@ class LocationEngine(
      *  late callbacks from a prior request can’t leak past a stop. */
     private var immediateFixCts: TraceletCancellationTokenSource? = null
     private var lastLocation: Location? = null
-    internal data class PaceSample(
-        val location: Location,
-        val speed: Double,
-        val filterReason: String? = null,
-        val source: String = "platform",
-        val reason: String = "valid",
-    ) {
+    internal data class PaceSample(val location: Location, val speed: Double) {
         val ageMs: Long
             get() = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
     }
@@ -170,24 +164,9 @@ class LocationEngine(
     internal var lastPaceSample: PaceSample? = null
         private set
     private var previousMotionLocation: Location? = null
-    private var lastMotionReason: String? = null
-
-    // Reports must distinguish unavailable evidence from a measured zero.
-    fun getMotionSpeedDiagnostics(): Map<String, Any?> = lastPaceSample?.let {
-        mapOf(
-            "motionFixAtMs" to it.location.time,
-            "motionSpeedMps" to it.speed.takeIf { speed -> speed >= 0 && speed.isFinite() },
-            "motionSpeedSource" to it.source,
-            "motionSpeedReason" to it.reason,
-        )
-    } ?: emptyMap()
 
     // All acquisition paths share the same evidence gate, independent of stored speed.
-    internal fun feedSpeedMotion(
-        location: Location,
-        isStartupFix: Boolean = false,
-        filterReason: String? = null,
-    ) {
+    internal fun feedSpeedMotion(location: Location, isStartupFix: Boolean = false) {
         val ageMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
         if (ageMs !in 0..MAX_PACE_FIX_AGE_MS) return
         val previous = previousMotionLocation
@@ -195,62 +174,27 @@ class LocationEngine(
         if (previous != null && location.elapsedRealtimeNanos <= previous.elapsedRealtimeNanos) return
         previousMotionLocation = Location(location)
         val raw = location.speed.toDouble()
-        var source = "unknown"
-        var reason = "no_speed"
         var motionSpeed = -1.0
         // A reported zero is a measurement, not a missing-speed sentinel.
         if (location.hasSpeed() && raw.isFinite() && raw >= 0) {
-            val uncertainty = if (Build.VERSION.SDK_INT >= 26 && location.hasSpeedAccuracy()) {
-                location.speedAccuracyMetersPerSecond.toDouble()
-            } else 0.0
-            val moving = config.getSpeedMovingThreshold()
-            val configuredStationary = config.getSpeedStationaryThreshold()
-            val stationary = if (configuredStationary > 0) minOf(configuredStationary, moving) else moving * 0.65
-            // An uncertainty interval crossing either boundary cannot support that pace vote.
-            if (uncertainty.isFinite() && uncertainty >= 0 &&
-                !(raw - uncertainty < moving && raw + uncertainty >= moving) &&
-                !(raw - uncertainty < stationary && raw + uncertainty >= stationary)
-            ) {
-                motionSpeed = raw
-                source = "platform"
-                reason = "valid"
-            } else reason = "speed_uncertainty"
+            motionSpeed = raw
         } else if (!isStartupFix && previous != null) {
             val dt = (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1e9
             val accuracy = location.accuracy.toDouble()
             val previousAccuracy = previous.accuracy.toDouble()
             val gate = config.getTrackingAccuracyThreshold()
-            // Provider changes and sub-500ms deltas can turn position noise into false speed.
-            reason = when {
-                location.provider != previous.provider -> "provider_changed"
-                dt < 0.5 -> "short_interval"
-                !location.hasAccuracy() || !previous.hasAccuracy() ||
-                    !accuracy.isFinite() || !previousAccuracy.isFinite() || accuracy <= 0 || previousAccuracy <= 0 ||
-                    (gate > 0 && (accuracy > gate || previousAccuracy > gate)) -> "position_accuracy"
-                else -> {
-                    val distance = previous.distanceTo(location).toDouble()
-                    // Only displacement outside both accuracy radii supports a motion vote.
-                    val significantDistance = distance - accuracy - previousAccuracy
-                    val implied = config.getMaxImpliedSpeed()
-                    when {
-                        !distance.isFinite() || significantDistance <= 0 -> "within_position_error"
-                        implied > 0 && distance / dt > implied -> "implied_speed"
-                        else -> {
-                            motionSpeed = significantDistance / dt
-                            source = "position_delta"
-                            "valid"
-                        }
-                    }
+            if (dt >= 0.5 && location.hasAccuracy() && previous.hasAccuracy() &&
+                accuracy.isFinite() && previousAccuracy.isFinite() && accuracy > 0 && previousAccuracy > 0 &&
+                (gate <= 0 || (accuracy <= gate && previousAccuracy <= gate))
+            ) {
+                val distance = previous.distanceTo(location).toDouble()
+                val implied = config.getMaxImpliedSpeed()
+                if (distance.isFinite() && distance > 0 && (implied <= 0 || distance / dt <= implied)) {
+                    motionSpeed = distance / dt
                 }
             }
         }
-        lastPaceSample = PaceSample(Location(location), motionSpeed, filterReason = filterReason, source = source, reason = reason)
-        // Persist evidence changes without writing one lifecycle log for every fix.
-        if (reason != lastMotionReason) {
-            TraceletLog.lifecycle("pace evidence: source=$source reason=$reason motionSpeed=$motionSpeed " +
-                "rawSpeed=${if (location.hasSpeed()) raw else "unknown"} accuracyM=${location.accuracy} fixMs=${location.time}")
-            lastMotionReason = reason
-        }
+        lastPaceSample = PaceSample(Location(location), motionSpeed)
         speedMotionSpeedSink?.invoke(motionSpeed)
     }
 
@@ -665,6 +609,14 @@ class LocationEngine(
     internal var isStationaryContinuous = false
         private set
 
+    internal var stationaryExitWake: (() -> Unit)? = null
+    private val stationaryExit = StationaryExitMonitor()
+    private val stationaryExitDistance: Double?
+        get() = config.getStationaryExitDistanceMeters().takeIf {
+            keepsStationaryStream && config.getMotionDetectionMode() == MotionDetectionMode.SMART &&
+                it.isFinite() && it > 0
+        }
+
     private var stationaryPaceTarget: Boolean? = null
     @Volatile
     private var pendingPaceCallback: TraceletLocationCallback? = null
@@ -673,6 +625,17 @@ class LocationEngine(
         synchronized(this) {
             paceRetryScheduled = false
             stationaryPaceTarget?.let(::applyContinuousPace)
+        }
+    }
+    private val stationaryExitWakeTask = Runnable {
+        synchronized(this) {
+            val wake = stationaryExitWake ?: return@synchronized
+            if (!state.enabled || state.isMoving || !isStationaryContinuous ||
+                stationaryPaceTarget != true || stationaryExitDistance == null
+            ) return@synchronized
+            stationaryExit.reset()
+            TraceletLog.lifecycle("stationary exit: waking from displacement")
+            wake()
         }
     }
 
@@ -1105,6 +1068,25 @@ class LocationEngine(
         paceRetryScheduled = false
     }
 
+    @Synchronized
+    private fun observeStationaryExit(location: Location) {
+        if (trackingCallback == null || !state.enabled) return
+        val distance = stationaryExitDistance
+        if (distance == null) {
+            stationaryExit.reset()
+        } else if (isStationaryContinuous && stationaryPaceTarget == true && !state.isMoving &&
+            stationaryExit.observeStationary(location, distance)
+        ) {
+            // Let the normal motion path process this fix before requesting a wake.
+            drHandler.removeCallbacks(stationaryExitWakeTask)
+            if (!drHandler.post(stationaryExitWakeTask)) {
+                TraceletLog.warning("stationary exit: could not schedule wake from displacement")
+            }
+        } else if (!isStationaryContinuous && stationaryPaceTarget != true && state.isMoving) {
+            stationaryExit.observeMoving(location)
+        }
+    }
+
     private fun removePaceCallback(callback: TraceletLocationCallback) {
         try {
             fusedClient.removeLocationUpdates(callback)
@@ -1150,7 +1132,9 @@ class LocationEngine(
     fun stop() {
         // A new session must not derive speed across the stopped interval.
         previousMotionLocation = null
+        stationaryExit.reset()
         cancelPaceRetry()
+        drHandler.removeCallbacks(stationaryExitWakeTask)
         stationaryPaceTarget = null
         val pending = pendingPaceCallback
         pendingPaceCallback = null
@@ -1265,6 +1249,10 @@ class LocationEngine(
                         enriched["event"] = "periodic"
                         enriched["odometer"] = state.odometer
                         
+                        // Only a speed the fix actually carried. `?: 0.0` here fed
+                        // the motion machine a fabricated "stopped" every time a
+                        // periodic fix arrived without one, which is the same
+                        // fabricated zero that drops a moving session to SLOWING.
                         // Motion already consumed the raw one-shot; this map is only for dispatch/logging.
                         val speed = resolved["speed"] as? Double
                         
@@ -1713,7 +1701,6 @@ class LocationEngine(
         stop()
         lastPaceSample = null
         previousMotionLocation = null
-        lastMotionReason = null
         stopAllWatchers()
         locationProcessor?.destroy()
         locationProcessor = null
@@ -1812,6 +1799,8 @@ class LocationEngine(
             return // Drop the mock location entirely.
         }
 
+        observeStationaryExit(location)
+
         // --- Geofence crossing evaluation on the RAW stream ---
         // Runs before the persistence distance filter below so a stationary
         // device (whose fixes that filter drops) is never starved of crossing
@@ -1833,7 +1822,19 @@ class LocationEngine(
         // Apply the same 500ms derivation floor to recorded speed and motion evidence.
         val rawComputedSpeed = if (distance > 0 && timeDelta >= 0.5) distance / timeDelta else 0.0
 
-        // The stored-speed fallback keeps its existing zero sentinel; motion uses its own evidence.
+        // A derived speed is only as good as its time base, and `timeDelta > 0` is
+        // satisfied by one millisecond. Two fixes delivered back to back — routine
+        // when a session starts and a cached fix arrives alongside a fresh one —
+        // divide a real distance by an almost-zero interval, which produced
+        // thousands of m/s from a stationary device, enough to wake the speed
+        // motion machine out of STATIONARY since speedWakeConfirmCount is 1 by
+        // default (#342).
+        //
+        // `maxImpliedSpeed` already encodes what counts as credible movement; above
+        // it this is an artefact, not a measurement. Report *no* speed rather than a
+        // fabricated one. The stored-speed fallback keeps its existing zero
+        // sentinel; motion uses its own evidence instead of treating that sentinel
+        // as a stationary measurement (#332).
         val maxImplied = config.getMaxImpliedSpeed().toDouble()
         val computedSpeed = if (maxImplied > 0 && rawComputedSpeed > maxImplied) {
             TraceletLog.debug(
@@ -1845,7 +1846,15 @@ class LocationEngine(
             rawComputedSpeed
         }
 
-        // Preserve measured zero; startup anchors must not derive speed across sessions.
+        // Use platform speed if available, otherwise use computed speed.
+        //
+        // The startup anchor (#385) has no valid time base for the derivation:
+        // `lastLocation` survives stop(), so the first fix of a new session in a
+        // live process would be derived against wherever the *previous* session
+        // ended. A device carried 5 km between two sessions yields ~8 m/s —
+        // inside `maxImpliedSpeed` (80 m/s), so nothing discards it. A Doppler
+        // reading is a real measurement and is kept; the derivation is dropped,
+        // for this one fix only, which is what "no speed" already means here.
         val effectiveSpeed = if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0) {
             location.speed.toDouble()
         } else if (isStartupFix) {
@@ -1905,7 +1914,26 @@ class LocationEngine(
             isMock = mock,
             adaptiveContext = adaptiveCtx,
         )
-        // Recorded speed and motion evidence have different quality requirements.
+        // IMPORTANT: Always feed the speed motion state machine, even when the
+        // Rust processor rejects the location for persistence/dispatch. The speed
+        // SM needs every speed reading to correctly transition between
+        // MOVING → SLOWING → STATIONARY. Without this, a stationary device
+        // whose locations are filtered (e.g. same lat/lng, no distance change)
+        // will never transition out of MOVING state.
+        //
+        // `result.effectiveSpeed` is the speed the processor resolved for this
+        // fix whether or not it accepted it — it used to be hardcoded to 0 on
+        // every rejection, which fed the machine a fabricated "stopped" for
+        // most of every drive (#332). Recorded speed and motion evidence now
+        // have different quality requirements; [feedSpeedMotion] resolves the
+        // latter from the raw fix rather than the processor's stored speed.
+        //
+        // The anchor keeps the measured-speed-only rule applied above: the
+        // *processor* derives its own speed from its own last accepted fix
+        // (`state.last_latitude`), which stop() does not clear either, so
+        // `result.effectiveSpeed` re-introduces exactly the cross-session
+        // derivation that `effectiveSpeed` just declined. The recorded location
+        // must not retain that cross-session speed either (#385).
         val recordedSpeed = if (isStartupFix) effectiveSpeed else result.effectiveSpeed
 
         // Only a *current* fix may tell the pace machine how fast we are going.
@@ -1939,7 +1967,7 @@ class LocationEngine(
                 )
                 staleFixesSincePace = 0
             }
-            feedSpeedMotion(location, isStartupFix, filterReason = result.reason)
+            feedSpeedMotion(location, isStartupFix)
         } else {
             staleFixesSincePace++
             // Once per run of stale fixes, not once per fix: the run is the
@@ -2023,7 +2051,9 @@ class LocationEngine(
         if (location.accuracy > 0 && location.accuracy <= 100) {
             lastGpsLocation = location
         }
-        // Keep startup anchors measured-only in the recorded-location cache too.
+        // `recordedSpeed`, not `result.effectiveSpeed`: this field is read as the
+        // session's current speed, so an anchor's derived value must not leak
+        // through the recorded-location cache either (#385).
         lastEffectiveSpeed = recordedSpeed
         state.lastLocationTime = location.time
 

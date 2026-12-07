@@ -18,6 +18,7 @@ final class PluginBackgroundRestoreTests: XCTestCase {
         _ = sdk.ready(config: config)
         let originalManager = sdk.locationEngine.locationManager
         defer {
+            UserDefaults.standard.removeObject(forKey: "com.tracelet.recording_paused")
             sdk.locationEngine.locationManager = originalManager
             _ = sdk.reset()
         }

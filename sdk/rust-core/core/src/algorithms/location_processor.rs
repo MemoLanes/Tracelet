@@ -215,12 +215,7 @@ impl LocationProcessorResult {
     /// Applied once at the exit of `process()` rather than threaded through
     /// each constructor, so a new rejection path cannot forget it and report a
     /// fix that looks like it was measured against a zero gate.
-    fn with_context(
-        mut self,
-        effective_distance_filter: f64,
-        anchor_age_seconds: f64,
-        accuracy: f64,
-    ) -> Self {
+    fn with_context(mut self, effective_distance_filter: f64, anchor_age_seconds: f64, accuracy: f64) -> Self {
         self.effective_distance_filter = effective_distance_filter;
         self.anchor_age_seconds = anchor_age_seconds;
         self.accuracy = accuracy;
@@ -722,11 +717,7 @@ impl LocationProcessor {
                             "ACCURACY_FILTER",
                             effective_speed,
                         )
-                        .with_context(
-                            effective_distance,
-                            time_delta,
-                            accuracy,
-                        );
+                        .with_context(effective_distance, time_delta, accuracy);
                     }
                 }
             }
@@ -783,11 +774,7 @@ impl LocationProcessor {
                         } else {
                             LocationProcessorResult::filtered("SPEED_FILTER", reported_speed)
                         }
-                        .with_context(
-                            effective_distance,
-                            time_delta,
-                            accuracy,
-                        );
+                        .with_context(effective_distance, time_delta, accuracy);
                     }
                 }
             }
@@ -988,12 +975,7 @@ mod tests {
     }
 
     /// A fix `metres` north of the base point, without a platform speed.
-    fn fix_at(
-        p: &LocationProcessor,
-        metres: f64,
-        accuracy: f64,
-        ts_ms: i64,
-    ) -> LocationProcessorResult {
+    fn fix_at(p: &LocationProcessor, metres: f64, accuracy: f64, ts_ms: i64) -> LocationProcessorResult {
         p.process(
             BASE_LAT + metres / M_PER_DEG_LAT,
             BASE_LNG,
@@ -1067,7 +1049,13 @@ mod tests {
         // Walking at ~1 m/s. Every one of these is inside the 750 m gate.
         let mut last = LocationProcessorResult::filtered("", 0.0);
         for step in 1..=59 {
-            last = fix_with_context(&p, step as f64, 5.0, step * 1_000, still_context());
+            last = fix_with_context(
+                &p,
+                step as f64,
+                5.0,
+                step * 1_000,
+                still_context(),
+            );
             assert!(
                 !last.accepted,
                 "fix at {step} s should still be thinned by adaptive sampling"

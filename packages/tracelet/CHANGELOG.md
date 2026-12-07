@@ -1,9 +1,3 @@
-## Unreleased
-
-**FIX**: Preserve measured zero speed through native and Rust processing. Motion uses validated platform speed or significant position displacement, rejects sub-500ms derivations and duplicate fixes, and treats unavailable speed through the existing slowing countdown. Diagnostic snapshots distinguish motion evidence from recorded speed.
-
-**FEAT**: Add `MotionConfig.enableGpsTremorOverride` (default `true`). Set it to `false` in Smart mode to keep accelerometer/activity and speed stationary decisions independent. The override now reads the same fix as the speed machine, with freshness and quality checks; switch logs include the trigger, both motion inputs, speed source, age and accuracy.
-
 ## 3.8.10 - 2026-11-12
 
 **FIX**: (Android) tracking recovers when the app is opened after a background restart. A foreground service that Android restarts in the background (for example after a low-memory kill) is denied location for its whole life, and opening the app reused that same service, so the notification stayed up and no fix arrived. Starting tracking with the app in the foreground now replaces it with a new service that Android allows to use location ([#436](https://github.com/Ikolvi/Tracelet/issues/436)).

@@ -2286,9 +2286,10 @@ class MotionConfig {
   /// while the phone is being held or shaken.
   bool get enableGpsTremorOverride => _enableGpsTremorOverride ?? true;
 
-  /// Displacement threshold in meters for waking continuous iOS SMART tracking
+  /// Displacement threshold in meters for waking continuous SMART tracking
   /// from stationary mode. The distance from the last accurate moving fix is
-  /// reduced by both fixes' horizontal accuracies. Zero disables it.
+  /// reduced by both fixes' horizontal accuracies.
+  /// Zero disables stationary exit recovery.
   double get stationaryExitDistanceMeters => _stationaryExitDistanceMeters ?? 0;
 
   /// Parses [MotionDetectionMode] from a String name or int index.

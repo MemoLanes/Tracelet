@@ -59,41 +59,76 @@ final class PaceFixAgeTests: XCTestCase {
     }
 
     func testMillisecondPositionDifferencesDoNotProvideMotionSpeed() {
-        for dt in [0.002, 0.008, 0.068] {
+        for dt in [0.002, 0.008, 0.068, 0.25] {
             let (engine, _) = makeEngine()
             var speed = 0.0
             engine.speedSink = { speed = $0 }
             engine.feedSpeedMotion(speedFix(-1, age: dt))
             engine.feedSpeedMotion(speedFix(-1, metres: 44))
             XCTAssertLessThan(speed, 0)
-            XCTAssertEqual(engine.getMotionSpeedDiagnostics()["motionSpeedReason"] as? String, "short_interval")
+            XCTAssertEqual(engine.lastPaceSample?.speed, speed)
         }
     }
 
-    func testPositionDriftWithinAccuracyIsUnknownRatherThanHighSpeed() {
+    func testPositionDeltaDoesNotSubtractAccuracyRadii() {
         let (engine, _) = makeEngine()
         var speed = 0.0
         engine.speedSink = { speed = $0 }
-        engine.feedSpeedMotion(speedFix(-1, age: 1, accuracy: 95))
-        engine.feedSpeedMotion(speedFix(-1, metres: 19.2, accuracy: 90))
-        XCTAssertLessThan(speed, 0)
-        XCTAssertEqual(engine.getMotionSpeedDiagnostics()["motionSpeedReason"] as? String, "within_position_error")
+        let previous = speedFix(-1, age: 1, accuracy: 95)
+        let current = speedFix(-1, metres: 19.2, accuracy: 90)
+        engine.feedSpeedMotion(previous)
+        engine.feedSpeedMotion(current)
+        let expected = current.distance(from: previous) / current.timestamp.timeIntervalSince(previous.timestamp)
+        XCTAssertGreaterThan(speed, 0)
+        XCTAssertEqual(speed, expected, accuracy: 0.001)
     }
 
     func testCrediblePositionDeltaCanStillDetectAVehicleWithoutPlatformSpeed() {
         let (engine, _) = makeEngine()
         var speed = 0.0
         engine.speedSink = { speed = $0 }
-        engine.feedSpeedMotion(speedFix(-1, age: 5))
-        engine.feedSpeedMotion(speedFix(-1, metres: 100))
-        XCTAssertEqual(speed, 18, accuracy: 0.1)
+        let previous = speedFix(-1, age: 5)
+        let current = speedFix(-1, metres: 100)
+        engine.feedSpeedMotion(previous)
+        engine.feedSpeedMotion(current)
+        let expected = current.distance(from: previous) / current.timestamp.timeIntervalSince(previous.timestamp)
+        XCTAssertGreaterThan(speed, 15)
+        XCTAssertEqual(speed, expected, accuracy: 0.001)
     }
 
-    func testUncertainSpeedInsideTheHysteresisBandIsUnknown() {
+    func testPlatformSpeedIsTrustedRegardlessOfSpeedAccuracy() {
+        for uncertainty in [-1.0, 0.07, 10] {
+            for speed in [0.0, 0.7, 3] {
+                let (engine, _) = makeEngine()
+                var speeds: [Double] = []
+                engine.speedSink = { speeds.append($0) }
+                engine.feedSpeedMotion(speedFix(speed, uncertainty: uncertainty))
+                XCTAssertEqual(engine.lastPaceSample?.speed, speed)
+                XCTAssertEqual(speeds, [speed])
+            }
+        }
+    }
+
+    func testStartupFixDoesNotDeriveSpeedFromAnEarlierPosition() {
         let (engine, _) = makeEngine()
-        engine.feedSpeedMotion(speedFix(0.7, uncertainty: 10))
-        XCTAssertEqual(engine.getMotionSpeedDiagnostics()["motionSpeedReason"] as? String, "speed_uncertainty")
-        XCTAssertNil(engine.getMotionSpeedDiagnostics()["motionSpeedMps"] as? Double)
+        var speed = 0.0
+        engine.speedSink = { speed = $0 }
+        engine.feedSpeedMotion(speedFix(-1, age: 5))
+        engine.feedSpeedMotion(speedFix(-1, metres: 100), isStartupFix: true)
+        XCTAssertLessThan(speed, 0)
+    }
+
+    func testStaleAndFutureFixesDoNotProvideMotionEvidence() {
+        let (engine, _) = makeEngine()
+        var speeds: [Double] = []
+        engine.speedSink = { speeds.append($0) }
+        engine.feedSpeedMotion(speedFix(3, age: LocationEngine.maximumPaceFixAge + 1))
+        engine.feedSpeedMotion(speedFix(3, age: -30))
+        XCTAssertNil(engine.lastPaceSample)
+        XCTAssertTrue(speeds.isEmpty)
+
+        engine.feedSpeedMotion(speedFix(0))
+        XCTAssertEqual(speeds, [0])
     }
 
     func testRepeatedAndOutOfOrderFixesCannotCountAsWakeConfirmations() {

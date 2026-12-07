@@ -404,6 +404,33 @@ class SmartMotionPostureSyncTest {
     }
 
     @Test
+    fun `a fresh displacement fix wakes a continuous stationary recording after signal loss`() {
+        config.setConfig(mapOf("motion" to mapOf(
+            "motionDetectionMode" to MotionDetectionMode.SMART.value,
+            "stationaryTrackingMode" to StationaryTrackingMode.CONTINUOUS.value,
+            "stationaryExitDistanceMeters" to 500.0,
+        )))
+        state.isMoving = true
+        engine.stationaryExitWake = { coordinator.onSpeedStateChange(true) }
+        engine.start()
+        idle()
+        coordinator.syncCurrentMode()
+        requireNotNull(client.callback).onLocationResult(listOf(evidenceFix(3f)))
+        idle()
+
+        coordinator.onSpeedStateChange(false)
+        assertTrue(engine.isStationaryContinuous)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(10))
+        val low = requireNotNull(client.callback)
+        low.onLocationResult(listOf(evidenceFix(null, metres = 600.0)))
+        idle()
+
+        assertFalse(engine.isStationaryContinuous)
+        assertTrue(state.isMoving)
+        assertNotSame(low, client.callback)
+    }
+
+    @Test
     fun `speed decision uses the current input even before the accepted cache updates`() {
         state.isMoving = true
         coordinator.syncCurrentMode()
@@ -425,7 +452,7 @@ class SmartMotionPostureSyncTest {
     }
 
     @Test
-    fun `a speed-filtered zero-speed fix cannot override moving acceleration`() {
+    fun `a measured zero can override moving acceleration when the position is filtered`() {
         config.setConfig(mapOf("maxImpliedSpeed" to 20))
         state.isMoving = true
         coordinator.syncCurrentMode()
@@ -440,11 +467,11 @@ class SmartMotionPostureSyncTest {
         callback.onLocationResult(listOf(evidenceFix(0f, metres = 300.0)))
         idle()
 
-        assertEquals("SPEED_FILTER", engine.lastPaceSample?.filterReason)
         assertEquals(0.0, requireNotNull(engine.lastPaceSample).speed, 0.001)
+        assertEquals(3.0, engine.lastEffectiveSpeed, 0.001)
         coordinator.onSpeedStateChange(false)
-        assertTrue(coordinator.isAccelMoving)
-        assertTrue(state.isMoving)
+        assertFalse(coordinator.isAccelMoving)
+        assertFalse(state.isMoving)
     }
 
     private fun evidenceFix(speed: Float?, metres: Double = 0.0, ageMs: Long = 0, accuracyM: Float = 5f, providerName: String = "gps", uncertainty: Float? = null) =
@@ -460,6 +487,7 @@ class SmartMotionPostureSyncTest {
 
     @Test
     fun `motion evidence keeps zero and rejects millisecond or inaccurate drift`() {
+        config.setConfig(mapOf("trackingAccuracyThreshold" to 50))
         org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
         val speeds = mutableListOf<Double>()
         engine.speedMotionSpeedSink = { speeds.add(it) }
@@ -468,18 +496,23 @@ class SmartMotionPostureSyncTest {
         assertEquals(listOf(0.0, 0.0), speeds)
         engine.feedSpeedMotion(evidenceFix(null, metres = 100.0, ageMs = 3998))
         assertTrue(speeds.last() < 0)
-        assertEquals("short_interval", engine.getMotionSpeedDiagnostics()["motionSpeedReason"])
         engine.feedSpeedMotion(evidenceFix(null, metres = 120.0, ageMs = 2000, accuracyM = 95f))
+        assertTrue(speeds.last() < 0)
         engine.feedSpeedMotion(evidenceFix(null, metres = 139.2, ageMs = 1000, accuracyM = 90f))
         assertTrue(speeds.last() < 0)
-        assertEquals("within_position_error", engine.getMotionSpeedDiagnostics()["motionSpeedReason"])
     }
 
     @Test
-    fun `uncertain speed inside the hysteresis band is also unknown`() {
-        engine.feedSpeedMotion(evidenceFix(0.7f, uncertainty = 10f))
-        assertEquals("speed_uncertainty", engine.getMotionSpeedDiagnostics()["motionSpeedReason"])
-        assertTrue(engine.lastPaceSample!!.speed < 0)
+    fun `platform speed is trusted despite an uncertainty band crossing pace thresholds`() {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = 2000, uncertainty = 10f))
+        engine.feedSpeedMotion(evidenceFix(0.7f, ageMs = 1000, uncertainty = 10f))
+        engine.feedSpeedMotion(evidenceFix(3f, uncertainty = 10f))
+        assertEquals(0.0, speeds[0], 0.001)
+        assertEquals(0.7, speeds[1], 0.001)
+        assertEquals(3.0, speeds[2], 0.001)
     }
 
     @Test
@@ -495,16 +528,42 @@ class SmartMotionPostureSyncTest {
     }
 
     @Test
-    fun `credible vehicle delta survives missing speed but provider switches do not`() {
+    fun `position delta uses full displacement across provider switches`() {
         org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
         val speeds = mutableListOf<Double>()
         engine.speedMotionSpeedSink = { speeds.add(it) }
         engine.feedSpeedMotion(evidenceFix(null, ageMs = 5000))
         engine.feedSpeedMotion(evidenceFix(null, metres = 100.0, ageMs = 1000))
-        assertEquals(22.5, speeds.last(), 0.1)
-        engine.feedSpeedMotion(evidenceFix(null, metres = 200.0, providerName = "network"))
-        assertTrue(speeds.last() < 0)
-        assertEquals("provider_changed", engine.getMotionSpeedDiagnostics()["motionSpeedReason"])
+        assertEquals(25.0, speeds.last(), 0.1)
+        engine.feedSpeedMotion(evidenceFix(null, metres = 150.0, providerName = "network"))
+        assertEquals(50.0, speeds.last(), 0.3)
+    }
+
+    @Test
+    fun `missing platform speed stays unknown without displacement or above the implied speed limit`() {
+        config.setConfig(mapOf("maxImpliedSpeed" to 20))
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(null, ageMs = 4000))
+        engine.feedSpeedMotion(evidenceFix(null, ageMs = 3000))
+        engine.feedSpeedMotion(evidenceFix(null, metres = 100.0, ageMs = 2000))
+        assertEquals(listOf(-1.0, -1.0, -1.0), speeds)
+
+        config.setConfig(mapOf("maxImpliedSpeed" to 0))
+        engine.feedSpeedMotion(evidenceFix(null, metres = 200.0, ageMs = 1000))
+        assertEquals(100.0, speeds.last(), 0.5)
+    }
+
+    @Test
+    fun `stale and future speed fixes do not reach the pace sink`() {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(20))
+        val speeds = mutableListOf<Double>()
+        engine.speedMotionSpeedSink = { speeds.add(it) }
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = LocationEngine.MAX_PACE_FIX_AGE_MS + 1))
+        engine.feedSpeedMotion(evidenceFix(0f, ageMs = -1000))
+        engine.feedSpeedMotion(evidenceFix(3f))
+        assertEquals(listOf(3.0), speeds)
     }
 
     /**

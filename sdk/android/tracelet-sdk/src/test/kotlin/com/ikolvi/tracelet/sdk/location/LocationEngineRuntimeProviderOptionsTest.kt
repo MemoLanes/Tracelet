@@ -101,30 +101,6 @@ class LocationEngineRuntimeProviderOptionsTest {
     }
 
     @Test
-    fun providerStationaryIntervalAppliesOnlyToStationaryTracking() {
-        val stationaryClient = object : TraceletLocationClient by client, StationaryLocationIntervalProvider {
-            override val stationaryContinuousIntervalMillis = 10_000L
-        }
-        TraceletServices.setProvider(RecordingServicesProvider(stationaryClient))
-        engine = LocationEngine(context, configManager, state, mock<TraceletEventSender>())
-        enableStationaryContinuous()
-        engine.applyContinuousPace(stationary = false)
-        assertEquals(1000L, client.requests.last().intervalMillis)
-        engine.applyContinuousPace(stationary = true)
-        assertEquals(10_000L, client.requests.last().intervalMillis)
-        assertEquals(10_000L, client.requests.last().minUpdateIntervalMillis)
-
-        val watch = engine.watchPosition(mapOf("interval" to 2000L))
-        assertTrue(watch >= 0)
-        assertEquals(2000L, client.requests.last().intervalMillis)
-        assertTrue(engine.stopWatchPosition(watch))
-
-        engine.applyContinuousPace(stationary = false)
-        assertEquals(1000L, client.requests.last().intervalMillis)
-        assertEquals(500L, client.requests.last().minUpdateIntervalMillis)
-    }
-
-    @Test
     fun nullOptionsRestoreConfiguredProviderValues() {
         engine.start()
         assertTrue(engine.updateLocationProviderOptions(1, 25.0))
@@ -178,6 +154,28 @@ class LocationEngineRuntimeProviderOptionsTest {
         assertEquals(moving, client.requests.last())
         assertFalse(engine.isStationaryContinuous)
         assertEquals(listOf(movingCallback, stationaryCallback), client.removedCallbacks)
+    }
+
+    @Test
+    fun providerStationaryIntervalAppliesOnlyToStationaryTracking() {
+        enableStationaryContinuous()
+        client.stationaryContinuousIntervalMillis = 10_000L
+
+        engine.applyContinuousPace(stationary = false)
+        val moving = client.requests.last()
+        assertEquals(1000L, moving.intervalMillis)
+        assertEquals(500L, moving.minUpdateIntervalMillis)
+        engine.applyContinuousPace(stationary = true)
+        assertEquals(10_000L, client.requests.last().intervalMillis)
+        assertEquals(10_000L, client.requests.last().minUpdateIntervalMillis)
+
+        val watch = engine.watchPosition(mapOf("interval" to 2000L))
+        assertTrue(watch >= 0)
+        assertEquals(2000L, client.requests.last().intervalMillis)
+        assertTrue(engine.stopWatchPosition(watch))
+
+        engine.applyContinuousPace(stationary = false)
+        assertEquals(moving, client.requests.last())
     }
 
     @Test
@@ -280,7 +278,8 @@ class LocationEngineRuntimeProviderOptionsTest {
     }
 }
 
-private class RecordingLocationClient : TraceletLocationClient {
+private class RecordingLocationClient : TraceletLocationClient, StationaryLocationIntervalProvider {
+    override var stationaryContinuousIntervalMillis = 0L
     val requests = mutableListOf<TraceletLocationRequest>()
     val callbacks = mutableListOf<TraceletLocationCallback>()
     val removedCallbacks = mutableListOf<TraceletLocationCallback>()

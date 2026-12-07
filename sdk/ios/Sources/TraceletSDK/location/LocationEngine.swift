@@ -107,9 +107,6 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     struct PaceSample {
         let location: CLLocation
         let speed: Double
-        let filterReason: String?
-        let source: String
-        let reason: String
         var age: TimeInterval { -location.timestamp.timeIntervalSinceNow }
     }
 
@@ -117,21 +114,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
     private(set) var lastPaceSample: PaceSample?
 
     private var previousMotionLocation: CLLocation?
-    private var lastMotionReason: String?
-
-    // Reports must distinguish unavailable evidence from a measured zero.
-    public func getMotionSpeedDiagnostics() -> [String: Any] {
-        guard let sample = lastPaceSample else { return [:] }
-        return [
-            "motionFixAtMs": sample.location.timestamp.timeIntervalSince1970 * 1000,
-            "motionSpeedMps": sample.speed >= 0 && sample.speed.isFinite ? sample.speed as Any : NSNull(),
-            "motionSpeedSource": sample.source,
-            "motionSpeedReason": sample.reason,
-        ]
-    }
 
     // All acquisition paths share the same evidence gate, independent of stored speed.
-    func feedSpeedMotion(_ location: CLLocation, isStartupFix: Bool = false, filterReason: String? = nil) {
+    func feedSpeedMotion(_ location: CLLocation, isStartupFix: Bool = false) {
         let age = -location.timestamp.timeIntervalSinceNow
         guard age >= 0, age <= Self.maximumPaceFixAge else { return }
         let previous = previousMotionLocation
@@ -139,54 +124,29 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         if let previous, location.timestamp <= previous.timestamp { return }
         previousMotionLocation = location
         let raw = location.speed
-        var source = "unknown"
-        var reason = "no_speed"
         var motionSpeed = -1.0
         // A reported zero is a measurement, not a missing-speed sentinel.
         if raw.isFinite, raw >= 0 {
-            let uncertainty = location.speedAccuracy
-            let moving = configManager.getSpeedMovingThreshold()
-            let configuredStationary = configManager.getSpeedStationaryThreshold()
-            let stationary = configuredStationary > 0 ? min(configuredStationary, moving) : moving * 0.65
-            // An uncertainty interval crossing either boundary cannot support that pace vote.
-            if uncertainty.isFinite, uncertainty >= 0,
-               !(raw - uncertainty < moving && raw + uncertainty >= moving),
-               !(raw - uncertainty < stationary && raw + uncertainty >= stationary) {
-                motionSpeed = raw
-                source = "platform"
-                reason = "valid"
-            } else { reason = "speed_uncertainty" }
+            motionSpeed = raw
         } else if !isStartupFix, let previous {
             let dt = location.timestamp.timeIntervalSince(previous.timestamp)
             let accuracy = location.horizontalAccuracy
             let previousAccuracy = previous.horizontalAccuracy
             let gate = Double(configManager.getTrackingAccuracyThreshold())
             // Sub-500ms deltas can turn position noise into false speed.
-            if dt < 0.5 { reason = "short_interval" }
-            else if !accuracy.isFinite || !previousAccuracy.isFinite || accuracy <= 0 || previousAccuracy <= 0
-                || (gate > 0 && (accuracy > gate || previousAccuracy > gate)) {
-                reason = "position_accuracy"
-            } else {
+            if dt >= 0.5,
+               accuracy.isFinite, previousAccuracy.isFinite,
+               accuracy > 0, previousAccuracy > 0,
+               gate <= 0 || (accuracy <= gate && previousAccuracy <= gate) {
                 let distance = location.distance(from: previous)
-                // Only displacement outside both accuracy radii supports a motion vote.
-                let significantDistance = distance - accuracy - previousAccuracy
                 let implied = Double(configManager.getMaxImpliedSpeed())
-                if !distance.isFinite || significantDistance <= 0 { reason = "within_position_error" }
-                else if implied > 0 && distance / dt > implied { reason = "implied_speed" }
-                else {
-                    motionSpeed = significantDistance / dt
-                    source = "position_delta"
-                    reason = "valid"
+                if distance.isFinite, distance > 0,
+                   implied <= 0 || distance / dt <= implied {
+                    motionSpeed = distance / dt
                 }
             }
         }
-        lastPaceSample = PaceSample(location: location, speed: motionSpeed, filterReason: filterReason, source: source, reason: reason)
-        // Persist evidence changes without writing one lifecycle log for every fix.
-        if reason != lastMotionReason {
-            TraceletLog.lifecycle("pace evidence: source=\(source) reason=\(reason) motionSpeed=\(motionSpeed) "
-                + "rawSpeed=\(raw) accuracyM=\(location.horizontalAccuracy) fixMs=\(location.timestamp.timeIntervalSince1970 * 1000)")
-            lastMotionReason = reason
-        }
+        lastPaceSample = PaceSample(location: location, speed: motionSpeed)
         speedSink?(motionSpeed)
     }
 
@@ -805,7 +765,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
 
     /// Switch from a stationary pace back to the moving continuous request.
     ///
+    /// From periodic or geofences, stops the periodic timer and resumes `startUpdatingLocation()`.
     /// A stationary continuous stream only needs an in-place accuracy update.
+    /// Background sessions remain active.
     public func switchToContinuous() {
         if isStationaryContinuousTracking {
             setStationaryContinuousTracking(false)
@@ -1048,7 +1010,6 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
         lastLocation = nil
         lastPaceSample = nil
         previousMotionLocation = nil
-        lastMotionReason = nil
         lastGpsLocation = nil
         oneShots.removeAll()
         stopAllWatchers()
@@ -1852,7 +1813,20 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             // Apply the same 500ms derivation floor to recorded speed and motion evidence.
             computedSpeed = (distance > 0 && timeDelta >= 0.5) ? distance / timeDelta : 0.0
 
-            // The stored-speed fallback keeps its existing zero sentinel; motion uses its own evidence.
+            // A derived speed is only as good as its time base, and `timeDelta > 0`
+            // is satisfied by one millisecond. A session start where CoreLocation
+            // flushes a cached fix alongside a fresh one divides a real distance by
+            // an almost-zero interval, which produced 10073 m/s from a phone on a
+            // desk — enough to wake the speed motion machine out of STATIONARY,
+            // since speedWakeConfirmCount is 1 by default (#342).
+            //
+            // `maxImpliedSpeed` already encodes what counts as credible movement;
+            // above it this is an artefact, not a measurement. Report *no* speed
+            // rather than a fabricated one. That is not #332 in reverse: this
+            // fallback is only used when the platform supplied no speed at all,
+            // so 0 is the pre-existing meaning of "unknown" rather than a value
+            // invented in place of a real reading. Motion uses its own evidence
+            // gate in `feedSpeedMotion`, independently of this stored-speed fallback.
             let maxImplied = Double(configManager.getMaxImpliedSpeed())
             if maxImplied > 0 && computedSpeed > maxImplied {
                 TraceletLog.debug(String(
@@ -1873,7 +1847,16 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             }
         }
 
-        // Preserve measured zero; startup anchors must not derive speed across sessions.
+        // Resolve effective speed: platform speed if available, otherwise computed.
+        //
+        // The startup anchor (#385) has no valid time base for the derivation:
+        // `lastLocation` survives stop(), so the first fix of a new session in a
+        // live process would be derived against wherever the *previous* session
+        // ended. A device carried 5 km between two sessions yields ~8 m/s —
+        // inside `maxImpliedSpeed` (80 m/s), so nothing discards it. A Doppler
+        // reading is a real measurement and is kept; the derivation is dropped,
+        // for this one fix only, which is what "no speed" already means here.
+        // A measured zero is also valid and must not be replaced by position drift.
         let effectiveSpeed = (location.speed.isFinite && location.speed >= 0)
             ? location.speed
             : (isStartupFix ? 0.0 : computedSpeed)
@@ -1927,7 +1910,26 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             isMock: mock,
             adaptiveContext: adaptiveCtx
         )
-        // Recorded speed and motion evidence have different quality requirements.
+        // IMPORTANT: Always feed the speed motion state machine, even when the
+        // Rust processor rejects the location for persistence/dispatch. The speed
+        // SM needs every speed reading to correctly transition between
+        // MOVING → SLOWING → STATIONARY. Without this, a stationary device
+        // whose locations are filtered (e.g. same lat/lng, no distance change)
+        // will never transition out of MOVING state.
+        //
+        // `result.effectiveSpeed` is the speed the processor resolved for this
+        // fix whether or not it accepted it — it used to be hardcoded to 0 on
+        // every rejection, which fed the machine a fabricated "stopped" for
+        // most of every drive (#332). Motion now uses its own quality-gated
+        // evidence in `feedSpeedMotion`, independently of the recorded speed.
+        //
+        // The anchor keeps the measured-speed-only rule applied above: the
+        // *processor* derives its own speed from its own last accepted fix
+        // (`state.last_latitude`), which stop() does not clear either, so
+        // `result.effectiveSpeed` re-introduces exactly the cross-session
+        // derivation that `effectiveSpeed` just declined. Keep that derivation
+        // out of the recorded speed too; motion separately uses measured-only
+        // startup evidence so it cannot overturn the committed pace (#385).
         let recordedSpeed = isStartupFix ? effectiveSpeed : result.effectiveSpeed
         // Only a *current* fix may tell the pace machine how fast we are going.
         //
@@ -1952,7 +1954,7 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
                     staleFixesSincePace, recordedSpeed))
                 staleFixesSincePace = 0
             }
-            feedSpeedMotion(location, isStartupFix: isStartupFix, filterReason: result.reason)
+            feedSpeedMotion(location, isStartupFix: isStartupFix)
         } else {
             staleFixesSincePace += 1
             // Once per run of stale fixes, not once per fix: the run is the
@@ -2027,7 +2029,9 @@ public final class LocationEngine: NSObject, CLLocationManagerDelegate {
             stateManager.addOdometer(distance: result.odometerDelta)
         }
 
-        // Keep startup anchors measured-only in the recorded-location cache too.
+        // `recordedSpeed`, not `result.effectiveSpeed`: this property is read as
+        // the session's current speed, so keep an anchor's cross-session derived
+        // value out of this cache as well (#385).
         lastEffectiveSpeed = recordedSpeed
 
         // Persist last periodic coordinates for cross-restart odometer
