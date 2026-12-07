@@ -1517,17 +1517,18 @@ class LocationEngine(
 
     /** Stops a specific watch position. */
     fun stopWatchPosition(watchId: Int): Boolean {
-        val callback = watchers.remove(watchId) ?: return false
+        val callback = watchers[watchId] ?: return false
         fusedClient.removeLocationUpdates(callback)
+        watchers.remove(watchId)
         return true
     }
 
     /** Stops all watch positions. */
     fun stopAllWatchers() {
-        for ((_, callback) in watchers) {
+        for ((watchId, callback) in watchers.entries.toList()) {
             fusedClient.removeLocationUpdates(callback)
+            watchers.remove(watchId)
         }
-        watchers.clear()
     }
 
     /**
@@ -1832,9 +1833,9 @@ class LocationEngine(
         //
         // `maxImpliedSpeed` already encodes what counts as credible movement; above
         // it this is an artefact, not a measurement. Report *no* speed rather than a
-        // fabricated one. The stored-speed fallback keeps its existing zero
-        // sentinel; motion uses its own evidence instead of treating that sentinel
-        // as a stationary measurement (#332).
+        // fabricated one. Internal processing keeps its existing zero fallback;
+        // serialized coordinates preserve missing speed separately. Motion uses
+        // its own evidence instead of treating the fallback as stationary (#332).
         val maxImplied = config.getMaxImpliedSpeed().toDouble()
         val computedSpeed = if (maxImplied > 0 && rawComputedSpeed > maxImplied) {
             TraceletLog.debug(
@@ -1855,7 +1856,8 @@ class LocationEngine(
         // inside `maxImpliedSpeed` (80 m/s), so nothing discards it. A Doppler
         // reading is a real measurement and is kept; the derivation is dropped,
         // for this one fix only, which is what "no speed" already means here.
-        val effectiveSpeed = if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0) {
+        val hasMeasuredSpeed = location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f
+        val effectiveSpeed = if (hasMeasuredSpeed) {
             location.speed.toDouble()
         } else if (isStartupFix) {
             0.0
@@ -1934,7 +1936,13 @@ class LocationEngine(
         // `result.effectiveSpeed` re-introduces exactly the cross-session
         // derivation that `effectiveSpeed` just declined. The recorded location
         // must not retain that cross-session speed either (#385).
-        val recordedSpeed = if (isStartupFix) effectiveSpeed else result.effectiveSpeed
+        // Missing speed is -1 in the serialized coordinates, as on iOS; a
+        // measured zero stays zero. Keep this sentinel out of processor inputs.
+        val recordedSpeed = when {
+            !hasMeasuredSpeed && (isStartupFix || !computedSpeed.isFinite() || computedSpeed <= 0.0) -> -1.0
+            isStartupFix -> effectiveSpeed
+            else -> result.effectiveSpeed
+        }
 
         // Only a *current* fix may tell the pace machine how fast we are going.
         //
@@ -2058,8 +2066,7 @@ class LocationEngine(
         state.lastLocationTime = location.time
 
         val actualEvent = if (isForcedAccept) "motionchange" else event
-        // Identical to result.effectiveSpeed for every fix but the anchor,
-        // which reports what was measured rather than what was derived (#385).
+        // Preserve missing-speed validity and the measured-only startup rule (#385).
         val enriched = enrichLocation(location, actualEvent, recordedSpeed, smoothedLat, smoothedLng)
 
         fun dispatch(finalEnriched: Map<String, Any?>) {
@@ -2153,8 +2160,12 @@ class LocationEngine(
         val battery = BatteryUtils.getBatteryInfo(context)
         val timestamp = isoFormatter.format(Date(location.time))
 
-        // Use provided effective speed, or fall back to platform speed.
-        val effectiveSpeed = speed ?: location.speed.toDouble()
+        // Android returns zero even when speed is absent; preserve iOS's -1 sentinel.
+        val effectiveSpeed = speed ?: if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) {
+            location.speed.toDouble()
+        } else {
+            -1.0
+        }
 
         val mock = isLocationMock(location)
 

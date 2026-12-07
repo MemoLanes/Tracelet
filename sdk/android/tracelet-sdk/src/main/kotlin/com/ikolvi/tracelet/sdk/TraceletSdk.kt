@@ -3931,15 +3931,17 @@ class TraceletSdk private constructor(private val context: Context) {
     private fun processTelematics(location: Map<String, Any?>) {
         @Suppress("UNCHECKED_CAST")
         val coords = location["coords"] as? Map<String, Any?> ?: return
-        val speed = (coords["speed"] as? Number)?.toDouble() ?: 0.0
-        val heading = (coords["heading"] as? Number)?.toDouble() ?: -1.0
         val lat = (coords["latitude"] as? Number)?.toDouble() ?: 0.0
         val lng = (coords["longitude"] as? Number)?.toDouble() ?: 0.0
-        // Capture speed/position for impact gating + the ML speed-history window
-        // unconditionally — crash detection can run without driving events.
-        lastSpeedMps = speed
         lastLat = lat
         lastLng = lng
+        val speed = (coords["speed"] as? Number)?.toDouble() ?: 0.0
+        // Keep unavailable speeds out of driving deltas and crash speed history.
+        if (!speed.isFinite() || speed < 0.0) return
+        val heading = (coords["heading"] as? Number)?.toDouble() ?: -1.0
+        // Capture speed for impact gating + the ML speed-history window
+        // unconditionally — crash detection can run without driving events.
+        lastSpeedMps = speed
         recordSpeedSample(speed)
         val engine = telematicsEngine ?: return
         val events = try {
