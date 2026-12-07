@@ -2639,8 +2639,17 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                     ..._buildPolygonDrawingLayers(),
                     _buildGeofenceTapTargets(),
                     _buildCurrentLocationMarker(),
-                    const SimpleAttributionWidget(
-                      source: Text('OpenStreetMap'),
+                    SafeArea(
+                      child: Align(
+                        alignment: Alignment.bottomRight,
+                        child: ColoredBox(
+                          color: Theme.of(context).colorScheme.surface,
+                          child: const Padding(
+                            padding: EdgeInsets.all(3),
+                            child: Text('flutter_map | © OpenStreetMap'),
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
