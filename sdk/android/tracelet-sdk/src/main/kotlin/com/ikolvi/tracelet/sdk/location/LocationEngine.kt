@@ -2221,7 +2221,10 @@ class LocationEngine(
         )
 
         val httpExtras = config.getHttpExtras()
-        if (httpExtras.isNotEmpty()) {
+        // Android returns 0.0 for absent altitude. Keep that distinct from sea level in the queue.
+        if (!location.hasAltitude()) {
+            result["extras"] = httpExtras + ("hasAltitude" to false)
+        } else if (httpExtras.isNotEmpty()) {
             result["extras"] = httpExtras
         }
 

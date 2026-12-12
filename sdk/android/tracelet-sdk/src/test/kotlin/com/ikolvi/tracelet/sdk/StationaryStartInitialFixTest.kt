@@ -341,6 +341,30 @@ class StationaryStartInitialFixTest {
     }
 
     @Test
+    fun `missing altitude survives the recording queue and measured zero stays valid`() {
+        ready(isMoving = true)
+        val fix = fix(lat = 10.787929, ageSeconds = 0)
+        val missing = sdk.locationEngine.enrichLocation(fix, "location")
+        sdk.insertLocation(missing)
+        val queued = sdk.getLocations(null).single { it["uuid"] == missing["uuid"] }
+        assertEquals(false, (queued["extras"] as? Map<*, *>)?.get("hasAltitude"))
+
+        fix.altitude = 0.0
+        val zero = sdk.locationEngine.enrichLocation(fix, "location")
+        assertTrue((zero["extras"] as? Map<*, *>)?.get("hasAltitude") != false)
+    }
+
+    @Test
+    fun `a rejected continuous registration fails the start and clears recording state`() {
+        ready(isMoving = true, extra = mapOf("motionDetectionMode" to 2, "stationaryTrackingMode" to 2))
+        client.rejectRegistration = true
+
+        assertEquals("LOCATION_FAILURE", sdk.start())
+        assertEquals(false, sdk.stateManager.enabled)
+        assertEquals(false, sdk.locationEngine.isTracking)
+    }
+
+    @Test
     fun `a moving start still acquires through the stream, not a one-shot`() {
         ready(isMoving = true)
 
@@ -380,11 +404,13 @@ class StationaryStartInitialFixTest {
 
 /** Records the one-shot requests [LocationEngine] makes of the provider. */
 private class InitialFixLocationClient : TraceletLocationClient {
+    var rejectRegistration = false
     var getCurrentLocationCalls = 0
     var lastCurrentLocationPriority = -1
     private var pendingOnSuccess: ((Location?) -> Unit)? = null
 
     fun reset() {
+        rejectRegistration = false
         getCurrentLocationCalls = 0
         lastCurrentLocationPriority = -1
         pendingOnSuccess = null
@@ -399,7 +425,9 @@ private class InitialFixLocationClient : TraceletLocationClient {
         request: TraceletLocationRequest,
         callback: TraceletLocationCallback,
         looper: Looper,
-    ) = Unit
+    ) {
+        check(!rejectRegistration) { "Registration rejected" }
+    }
 
     override fun removeLocationUpdates(callback: TraceletLocationCallback) = Unit
 
