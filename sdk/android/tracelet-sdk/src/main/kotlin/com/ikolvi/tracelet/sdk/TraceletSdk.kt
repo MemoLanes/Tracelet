@@ -1021,7 +1021,7 @@ class TraceletSdk private constructor(private val context: Context) {
     /**
      * Starts continuous location tracking.
      *
-     * @return Error string if not ready or permission denied, null on success.
+     * @return Error string if not ready, permission denied or registration failed, null on success.
      */
     fun start(isResume: Boolean = false): String? {
         if (!isReady) return "NOT_READY"
@@ -1285,6 +1285,11 @@ class TraceletSdk private constructor(private val context: Context) {
 
         if (stateManager.isMoving) {
             locationEngine.start()
+            // Pending registrations count as tracking. Only a synchronous failure leaves no stream.
+            if (!isResume && !locationEngine.isTracking) {
+                stop()
+                return "LOCATION_FAILURE"
+            }
         } else {
             changePace(false)
             // Fresh stationary starts can deduplicate both inputs without applying Low to the stream.
